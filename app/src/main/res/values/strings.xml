@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Local Bot API</string>
+    <string name="app_version">Version %1$s</string>
+
+    <string name="action_back">Back</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_logs">Logs</string>
+    <string name="action_start">Start server</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_restart">Restart</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_send_telegram">Send to Telegram</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_save">Save</string>
+    <string name="action_choose_folder">Choose folder</string>
+    <string name="action_use_app_folder">Use app inbox</string>
+    <string name="action_clear">Clear</string>
+    <string name="toast_copied">Address copied</string>
+    <string name="toast_saved">Settings saved</string>
+    <string name="busy_sending">Sending…</string>
+
+    <string name="status_running">Running</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_error">Error</string>
+    <string name="status_connected">Connected to Telegram</string>
+    <string name="status_listening">Listening on %1$s:%2$d</string>
+    <string name="status_not_running_hint">Start the server to connect TDLib and accept local HTTP requests.</string>
+
+    <string name="limit_badge">2 GB local upload</string>
+    <string name="send_limit_hint">Photos over 10 MB are sent as documents. Videos, documents and audio can be up to 2 GB each.</string>
+    <string name="progress_percent">%1$d%%</string>
+
+    <string name="section_send_mode">Send mode</string>
+    <string name="mode_files">Send folder files</string>
+    <string name="mode_text">Text only</string>
+    <string name="mode_files_desc">Files are sorted naturally. Groups of 2–10 same-type files are sent as media albums.</string>
+    <string name="mode_text_desc">Only message.md is read and sent as one text message.</string>
+
+    <string name="workdir_current">Working directory</string>
+    <string name="workdir_app_default">App inbox (BotInbox)</string>
+
+    <string name="conversation_title">Telegram Bot</string>
+    <string name="conversation_no_chat">Chat ID is not set</string>
+    <string name="bot_avatar_letter">B</string>
+    <string name="parse_mode_label">Parse mode</string>
+    <string name="parse_none">Plain text</string>
+    <string name="parse_html">HTML</string>
+    <string name="parse_markdown">MarkdownV2</string>
+    <string name="dropdown_arrow">▾</string>
+    <string name="dropdown_selected">✓ %1$s</string>
+
+    <string name="preview_files_count">%1$d file(s) in the folder</string>
+    <string name="preview_empty_files">The folder is empty. Only the message.md caption will be sent.</string>
+    <string name="preview_no_caption">message.md was not found. Files will be sent without a caption.</string>
+    <string name="preview_empty_text">message.md was not found. Text cannot be sent.</string>
+    <string name="preview_caption_hint">The caption is attached to the last media message.</string>
+
+    <string name="media_photo">Photo</string>
+    <string name="media_video">Video</string>
+    <string name="media_audio">Audio</string>
+    <string name="media_voice">Voice</string>
+    <string name="media_video_note">Video note</string>
+    <string name="media_animation">Animation</string>
+    <string name="media_document">File</string>
+
+    <string name="title_settings">Settings</string>
+    <string name="settings_hint">Credentials, network, local server and sending options live here. The main screen only keeps the everyday controls.</string>
+    <string name="settings_workdir_hint">Choose the working directory on the main screen. Set the caption filename here.</string>
+
+    <string name="section_telegram">Telegram credentials</string>
+    <string name="field_api_id">api_id</string>
+    <string name="field_api_hash">api_hash</string>
+    <string name="field_bot_token">Bot token</string>
+    <string name="field_chat_id">Chat ID</string>
+    <string name="field_thread_id">Thread ID (optional)</string>
+    <string name="support_api_id">Required for TDLib login. Get it from my.telegram.org.</string>
+    <string name="support_api_hash">Pair it with api_id and keep it private.</string>
+    <string name="support_bot_token">From @BotFather, for example 123456789:AAH…</string>
+    <string name="support_chat_id">Numeric ID or @username. If a -100… ID reports Chat not found, try the public @username.</string>
+    <string name="support_thread_id">Forum topic ID from Copy Topic Link; leave empty for the main chat.</string>
+    <string name="description_credentials">api_id and api_hash come from my.telegram.org; the Bot token comes from @BotFather. All three are used by TDLib.</string>
+
+    <string name="section_network">Network</string>
+    <string name="field_proxy">Proxy</string>
+    <string name="proxy_none">No proxy</string>
+    <string name="proxy_http">HTTP</string>
+    <string name="proxy_socks5">SOCKS5</string>
+    <string name="field_proxy_host">Proxy host</string>
+    <string name="field_proxy_port">Proxy port</string>
+    <string name="field_proxy_user">Proxy username (optional)</string>
+    <string name="field_proxy_password">Proxy password (optional)</string>
+
+    <string name="section_server">Local server</string>
+    <string name="field_port">Listen port</string>
+    <string name="support_port">Range 1024–65535. Loopback only by default.</string>
+    <string name="option_bind_lan">Allow LAN access</string>
+    <string name="support_bind_lan">Exposes the local API to your Wi-Fi network. Set an access secret.</string>
+    <string name="field_secret">Local access secret (optional)</string>
+    <string name="support_secret">Required for /local/send from non-loopback clients.</string>
+
+    <string name="section_workdir">Working directory and caption</string>
+    <string name="field_caption_file">Caption file</string>
+    <string name="support_caption_file">Caption text is read from this file in the working directory. Default: message.md</string>
+
+    <string name="section_options">Sending options</string>
+    <string name="option_disable_notification">Send silently</string>
+    <string name="option_protect_content">Protect content</string>
+    <string name="option_move_after_send">Move sent files to sent/</string>
+    <string name="option_auto_start">Start server on boot</string>
+
+    <string name="section_logs">Logs</string>
+    <string name="logs_empty">No logs yet.</string>
+    <string name="action_copy_all">Copy all</string>
+    <string name="logs_copied">Logs copied</string>
+
+    <string name="error_credentials_required">Fill in api_id, api_hash and the Bot token first.</string>
+    <string name="error_token_format">Bot token should contain a colon, like 123456:ABC…</string>
+    <string name="error_chat_required">Chat ID is required.</string>
+    <string name="error_port">Port must be between 1024 and 65535.</string>
+    <string name="error_proxy_host">Proxy host is required.</string>
+    <string name="error_proxy_port">Proxy port must be between 1 and 65535.</string>
+    <string name="error_api_id">api_id must be a number.</string>
+    <string name="error_thread_id">Thread ID must be a positive number.</string>
+    <string name="error_chat_missing">Chat ID is not configured.</string>
+    <string name="error_workdir_empty">The working directory is empty and message.md was not found.</string>
+    <string name="error_message_empty">message.md is empty, so there is no text to send.</string>
+    <string name="error_tdlib_start">TDLib could not start. Check the network, proxy and credentials.</string>
+
+    <string name="status_scanning">Scanning the working directory…</string>
+    <string name="status_sending_file">Sending %1$s via %2$s…</string>
+    <string name="status_sending_batch">Sending message %1$d/%2$d (%3$d files)…</string>
+    <string name="status_sending_text">Sending the caption as a text message…</string>
+    <string name="status_send_done">Sent %1$d file(s) in %2$d media message(s)</string>
+    <string name="status_send_failed">Send failed: %1$s</string>
+    <string name="status_text_only">Sent the caption as a text message</string>
+
+    <string name="notification_channel_service">Bot service</string>
+    <string name="notification_title_server">Local Bot API</string>
+    <string name="notification_text_idle">Preparing the service</string>
+    <string name="notification_text_connecting">Connecting to Telegram…</string>
+    <string name="notification_text_connected">Connected to Telegram</string>
+    <string name="notification_text_running">Listening on port %1$d</string>
+    <string name="notification_text_error">Server error: %1$s</string>
+    <string name="notification_title_sending">Sending files</string>
+    <string name="notification_text_scanning">Scanning the working directory…</string>
+    <string name="notification_text_uploading">Uploading %1$d%%</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="notification_action_send">Send now</string>
+
+    <string name="description_tdlib">TDLib MTProto direct connection: api_id and api_hash really sign the login, so the 50 MB cloud Bot API limit no longer applies.</string>
+</resources>

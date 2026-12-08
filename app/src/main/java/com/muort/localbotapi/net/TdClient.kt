@@ -1,0 +1,577 @@
+package com.muort.localbotapi.net
+
+import android.content.Context
+import android.os.Build
+import com.muort.localbotapi.BuildConfig
+import com.muort.localbotapi.config.BotConfig
+import com.muort.localbotapi.config.ProxyMode
+import com.muort.localbotapi.core.BotRuntime
+import io.github.up9cloud.td.JsonClient
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+class TdException(val code: Int, message: String) : Exception(message)
+
+/**
+ * Small Kotlin wrapper around TDLib's JSON interface.
+ *
+ * The app talks MTProto directly through TDLib, so api_id/api_hash are really used
+ * and uploads are no longer limited to the cloud Bot API's 50 MB.
+ */
+class TdClient(
+    private val context: Context,
+    private val config: BotConfig,
+    private val onUploadProgress: (Float?) -> Unit = {}
+) {
+    private val clientPointer: Long
+    private val running = AtomicBoolean(true)
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+    private val messageWaiters = ConcurrentHashMap<Long, CompletableDeferred<Unit>>()
+    private val completedMessages = ConcurrentHashMap.newKeySet<Long>()
+    private val failedMessages = ConcurrentHashMap<Long, TdException>()
+    private val uploadProgress = ConcurrentHashMap<Int, Pair<Long, Long>>()
+    private val ready = CompletableDeferred<Boolean>()
+    private val closed = CompletableDeferred<Unit>()
+    private val destroyed = AtomicBoolean(false)
+    private val chatCache = ConcurrentHashMap<String, ChatTarget>()
+    private val receiveThread: Thread
+
+    private data class ChatTarget(val id: Long, val isForum: Boolean)
+
+    @Volatile private var authorized = false
+    @Volatile private var stopped = false
+    @Volatile private var paramsSent = false
+    @Volatile private var tokenSent = false
+    @Volatile private var proxySent = false
+    @Volatile private var lastError: String? = null
+
+    init {
+        prepareStorage()
+        clientPointer = try {
+            JsonClient.td_json_client_create()
+        } catch (t: Throwable) {
+            throw TdException(-1, "TDLib native library could not be loaded: ${t.message}")
+        }
+        if (clientPointer == 0L) {
+            throw TdException(-1, "TDLib client could not be created")
+        }
+        receiveThread = Thread({ receiveLoop() }, "tdlib-receive")
+    }
+
+    val isReady: Boolean get() = authorized && !stopped
+
+    fun start() {
+        if (!receiveThread.isAlive) receiveThread.start()
+    }
+
+    suspend fun awaitReady(timeoutMillis: Long = 90_000L): Boolean {
+        return withTimeoutOrNull(timeoutMillis) { ready.await() } ?: false
+    }
+
+    fun lastError(): String? = lastError
+
+    /**
+     * Rebuilds the local TDLib database when the bot identity changes. Otherwise an old
+     * authorized session would silently ignore a newly entered bot token.
+     */
+    private fun prepareStorage() {
+        val root = File(context.filesDir, "tdlib")
+        val marker = File(context.filesDir, "tdlib.identity")
+        val identity = "${config.apiId.trim()}:${config.apiHash.trim()}:${config.botToken.trim()}"
+        val oldIdentity = runCatching { marker.readText() }.getOrNull()
+        if (oldIdentity != null && oldIdentity != identity) {
+            root.deleteRecursively()
+        }
+        root.mkdirs()
+        runCatching { marker.writeText(identity) }
+    }
+
+    private fun receiveLoop() {
+        while (running.get()) {
+            val raw = try {
+                JsonClient.td_json_client_receive(clientPointer, 1.0)
+            } catch (t: Throwable) {
+                if (!stopped) {
+                    lastError = t.message ?: "TDLib receive failed"
+                    BotRuntime.log("TDLib receive error: ${t.message}")
+                }
+                break
+            } ?: continue
+
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: continue
+            val extra = json.optString("@extra")
+            if (extra.isNotEmpty()) {
+                pending.remove(extra)?.complete(json)
+                continue
+            }
+            handleUpdate(json)
+        }
+    }
+
+    private fun handleUpdate(json: JSONObject) {
+        when (json.optString("@type")) {
+            "updateAuthorizationState" -> {
+                val state = json.optJSONObject("authorization_state")?.optString("@type").orEmpty()
+                handleAuthorizationState(state)
+            }
+
+            "updateMessageSendSucceeded" -> {
+                val oldId = json.optLong("old_message_id", 0L)
+                if (oldId != 0L) {
+                    completedMessages.add(oldId)
+                    messageWaiters.remove(oldId)?.complete(Unit)
+                    failedMessages.remove(oldId)
+                }
+            }
+
+            "updateMessageSendFailed" -> {
+                val oldId = json.optLong("old_message_id", 0L)
+                if (oldId != 0L) {
+                    val error = json.optJSONObject("error")
+                    val exception = TdException(
+                        error?.optInt("code", -1) ?: -1,
+                        error?.optString("message").orEmpty().ifBlank { "Message send failed" }
+                    )
+                    failedMessages[oldId] = exception
+                    messageWaiters.remove(oldId)?.completeExceptionally(exception)
+                }
+            }
+
+            "updateFile" -> {
+                val file = json.optJSONObject("file") ?: return
+                val remote = file.optJSONObject("remote") ?: return
+                val id = file.optInt("id", 0)
+                if (id == 0) return
+                val active = remote.optBoolean("is_uploading_active", false)
+                if (active) {
+                    val total = file.optLong("size", 0L)
+                        .takeIf { it > 0L }
+                        ?: file.optLong("expected_size", 0L)
+                    val uploaded = remote.optLong("uploaded_size", 0L)
+                    if (total > 0L) uploadProgress[id] = uploaded to total
+                } else {
+                    uploadProgress.remove(id)
+                }
+                publishUploadProgress()
+            }
+
+            "error" -> {
+                val code = json.optInt("code", -1)
+                val message = json.optString("message").orEmpty().ifBlank { "TDLib error" }
+                lastError = message
+                BotRuntime.log("TDLib error $code: $message")
+                if (!authorized && !ready.isCompleted) {
+                    BotRuntime.setStatus(message)
+                    if (code == 400 || code == 401 || code == 403 || code == 404) {
+                        ready.complete(false)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleAuthorizationState(state: String) {
+        when (state) {
+            "authorizationStateWaitTdlibParameters" -> sendTdlibParameters()
+            "authorizationStateWaitPhoneNumber" -> {
+                if (!tokenSent) {
+                    tokenSent = true
+                    sendProxyIfNeeded()
+                    if (config.botToken.trim().isEmpty()) {
+                        lastError = "Bot token is empty"
+                        BotRuntime.log(lastError!!)
+                    } else {
+                        sendRaw(
+                            JSONObject()
+                                .put("@type", "checkAuthenticationBotToken")
+                                .put("token", config.botToken.trim())
+                        )
+                    }
+                }
+            }
+
+            "authorizationStateReady" -> {
+                authorized = true
+                ready.complete(true)
+                BotRuntime.log("TDLib authorized as a bot")
+            }
+
+            "authorizationStateClosed" -> {
+                authorized = false
+                stopped = true
+                ready.complete(false)
+                closed.complete(Unit)
+                running.set(false)
+            }
+
+            "authorizationStateClosing", "authorizationStateLoggingOut" -> Unit
+            else -> {
+                if (state.isNotBlank()) {
+                    BotRuntime.log("TDLib auth state: $state")
+                }
+            }
+        }
+    }
+
+    private fun sendTdlibParameters() {
+        if (paramsSent) return
+        paramsSent = true
+
+        val root = File(context.filesDir, "tdlib")
+        val database = File(root, "database").apply { mkdirs() }
+        val files = File(root, "files").apply { mkdirs() }
+        val apiId = config.apiIdNumber
+        if (apiId == null) {
+            lastError = "api_id is invalid"
+            BotRuntime.log(lastError!!)
+        }
+
+        val request = JSONObject()
+            .put("@type", "setTdlibParameters")
+            .put("use_test_dc", false)
+            .put("database_directory", database.absolutePath)
+            .put("files_directory", files.absolutePath)
+            .put("database_encryption_key", "")
+            .put("use_file_database", true)
+            .put("use_chat_info_database", true)
+            .put("use_message_database", true)
+            .put("use_secret_chats", false)
+            .put("api_id", apiId ?: 0)
+            .put("api_hash", config.apiHash.trim())
+            .put("system_language_code", "en")
+            .put("device_model", Build.MODEL ?: "Android")
+            .put("system_version", "Android ${Build.VERSION.RELEASE}")
+            .put("application_version", BuildConfig.VERSION_NAME)
+        sendRaw(request)
+    }
+
+    private fun sendProxyIfNeeded() {
+        if (proxySent) return
+        proxySent = true
+        if (config.proxyMode == ProxyMode.NONE) return
+
+        val type = if (config.proxyMode == ProxyMode.SOCKS5) {
+            JSONObject()
+                .put("@type", "proxyTypeSocks5")
+                .put("username", config.proxyUser)
+                .put("password", config.proxyPassword)
+        } else {
+            JSONObject()
+                .put("@type", "proxyTypeHttp")
+                .put("username", config.proxyUser)
+                .put("password", config.proxyPassword)
+                .put("http_only", false)
+        }
+        val proxy = JSONObject()
+            .put("@type", "proxy")
+            .put("server", config.proxyHost)
+            .put("port", config.proxyPortNumber)
+            .put("type", type)
+        sendRaw(
+            JSONObject()
+                .put("@type", "addProxy")
+                .put("proxy", proxy)
+                .put("enable", true)
+                .put("comment", "")
+        )
+    }
+
+    private fun sendRaw(json: JSONObject) {
+        if (stopped) return
+        try {
+            JsonClient.td_json_client_send(clientPointer, json.toString())
+        } catch (t: Throwable) {
+            lastError = t.message ?: "TDLib send failed"
+            BotRuntime.log("TDLib send error: ${t.message}")
+        }
+    }
+
+    private suspend fun request(body: JSONObject, timeoutMillis: Long = 30_000L): JSONObject {
+        if (stopped) throw TdException(-1, "TDLib is closed")
+        val extra = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<JSONObject>()
+        pending[extra] = deferred
+        body.put("@extra", extra)
+        sendRaw(body)
+
+        val response = withTimeoutOrNull(timeoutMillis) { deferred.await() }
+            ?: throw TdException(-1, "TDLib request timed out: ${body.optString("@type")}")
+        pending.remove(extra)
+        if (response.optString("@type") == "error") {
+            throw TdException(
+                response.optInt("code", -1),
+                response.optString("message").orEmpty().ifBlank { "TDLib error" }
+            )
+        }
+        return response
+    }
+
+    private suspend fun awaitMessage(messageId: Long) {
+        if (messageId == 0L) return
+        failedMessages[messageId]?.let { throw it }
+        if (completedMessages.contains(messageId)) return
+
+        val waiter = CompletableDeferred<Unit>()
+        val previous = messageWaiters.putIfAbsent(messageId, waiter)
+        if (previous == null) {
+            try {
+                if (completedMessages.contains(messageId)) {
+                    waiter.complete(Unit)
+                } else {
+                    waiter.await()
+                }
+            } finally {
+                messageWaiters.remove(messageId)
+            }
+        } else {
+            previous.await()
+        }
+        failedMessages[messageId]?.let { throw it }
+    }
+
+    suspend fun resolveChat(raw: String): Long = resolveTarget(raw).id
+
+    private suspend fun resolveTarget(raw: String): ChatTarget {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) throw TdException(-1, "Chat ID is empty")
+
+        // Bot API 和 TDLib 的超级群/频道 ID 都是 -100... 形式，但 TDLib 不会像
+        // 官方 Bot API 那样自动把任意数字 ID 解析成 chat。机器人账号调用 getChat
+        // 会走网络，先把目标 chat 载入本地数据库，否则 sendMessage 会直接返回
+        // CHAT_NOT_FOUND。
+        trimmed.toLongOrNull()?.let { numeric ->
+            chatCache["id:$numeric"]?.let { return it }
+            val chat = try {
+                request(
+                    JSONObject()
+                        .put("@type", "getChat")
+                        .put("chat_id", numeric),
+                    30_000L
+                )
+            } catch (e: TdException) {
+                if (e.code == 400 || e.message?.contains("Chat not found", ignoreCase = true) == true) {
+                    throw TdException(
+                        400,
+                        "目标会话不可见（$numeric）。请确认 bot 已加入该群/频道并拥有发言权限；" +
+                            "公开群/频道可把 Chat ID 改成 @username 再试"
+                    )
+                }
+                throw e
+            }
+            val id = chat.optLong("id", 0L).takeIf { it != 0L } ?: numeric
+            val target = ChatTarget(id, isForumChat(chat))
+            chatCache["id:$numeric"] = target
+            return target
+        }
+
+        val username = trimmed.removePrefix("@").removePrefix("https://t.me/").trim('/')
+        if (username.isEmpty()) throw TdException(-1, "Chat ID is invalid")
+        chatCache[username]?.let { return it }
+        val chat = request(
+            JSONObject()
+                .put("@type", "searchPublicChat")
+                .put("username", username),
+            30_000L
+        )
+        val id = chat.optLong("id", 0L)
+        if (id == 0L) throw TdException(-1, "Chat @$username was not found")
+        val target = ChatTarget(id, isForumChat(chat))
+        chatCache[username] = target
+        return target
+    }
+
+    /**
+     * TDLib 的 messageTopicThread 只用于频道/超级群的“评论串”，
+     * 论坛话题必须使用 messageTopicForum + forum_topic_id。否则 TDLib 会把
+     * 话题 ID 当成 message id，报 Invalid message thread identifier specified。
+     */
+    private suspend fun isForumChat(chat: JSONObject): Boolean {
+        val type = chat.optJSONObject("type") ?: return false
+        if (type.optString("@type") != "chatTypeSupergroup") return false
+        val supergroupId = type.optLong("supergroup_id", 0L)
+        if (supergroupId == 0L) return false
+        return try {
+            val supergroup = request(
+                JSONObject()
+                    .put("@type", "getSupergroup")
+                    .put("supergroup_id", supergroupId),
+                30_000L
+            )
+            supergroup.optBoolean("is_forum", false)
+        } catch (_: TdException) {
+            false
+        }
+    }
+
+    suspend fun parseFormattedText(text: String, parseMode: String): JSONObject {
+        val mode = when (parseMode.trim().uppercase()) {
+            "HTML" -> JSONObject().put("@type", "textParseModeHTML")
+            "MARKDOWN", "MARKDOWNV2", "MD" -> JSONObject()
+                .put("@type", "textParseModeMarkdown")
+                .put("version", 2)
+            else -> null
+        }
+        if (mode == null) {
+            return JSONObject()
+                .put("@type", "formattedText")
+                .put("text", text)
+                .put("entities", JSONArray())
+        }
+        return request(
+            JSONObject()
+                .put("@type", "parseTextEntities")
+                .put("text", text)
+                .put("parse_mode", mode),
+            30_000L
+        )
+    }
+
+    suspend fun sendMessage(
+        chatId: String,
+        threadId: Long?,
+        content: JSONObject,
+        disableNotification: Boolean,
+        protectContent: Boolean
+    ): JSONObject {
+        val target = resolveTarget(chatId)
+        val request = JSONObject()
+            .put("@type", "sendMessage")
+            .put("chat_id", target.id)
+            .put("topic_id", topicId(threadId, target.isForum))
+            .put("reply_to", JSONObject.NULL)
+            .put("options", sendOptions(disableNotification, protectContent))
+            .put("reply_markup", JSONObject.NULL)
+            .put("input_message_content", content)
+        val result = request(request, 600_000L)
+        awaitMessage(result.optLong("id", 0L))
+        BotRuntime.log(
+            "TDLib sendMessage chat=${target.id} forum=${target.isForum} " +
+                "requestedTopic=${threadId ?: 0} id=${result.optLong("id", 0L)} " +
+                "resultTopic=${topicSummary(result)}"
+        )
+        return result
+    }
+
+    suspend fun sendAlbum(
+        chatId: String,
+        threadId: Long?,
+        contents: List<JSONObject>,
+        disableNotification: Boolean,
+        protectContent: Boolean
+    ): JSONArray {
+        require(contents.size in 2..10) { "A media group must contain 2 to 10 items" }
+        val target = resolveTarget(chatId)
+        val array = JSONArray()
+        contents.forEach { array.put(it) }
+        val request = JSONObject()
+            .put("@type", "sendMessageAlbum")
+            .put("chat_id", target.id)
+            .put("topic_id", topicId(threadId, target.isForum))
+            .put("reply_to", JSONObject.NULL)
+            .put("options", sendOptions(disableNotification, protectContent))
+            .put("input_message_contents", array)
+        val result = request(request, 600_000L)
+        val messages = result.optJSONArray("messages") ?: JSONArray()
+        for (index in 0 until messages.length()) {
+            val message = messages.optJSONObject(index) ?: continue
+            awaitMessage(message.optLong("id", 0L))
+        }
+        BotRuntime.log(
+            "TDLib sendAlbum chat=${target.id} forum=${target.isForum} " +
+                "requestedTopic=${threadId ?: 0} items=${contents.size} returned=${messages.length()} " +
+                "resultTopics=${(0 until messages.length()).joinToString(",") { index ->
+                    messages.optJSONObject(index)?.let { topicSummary(it) } ?: "?"
+                }}"
+        )
+        return messages
+    }
+
+    suspend fun getMe(): JSONObject = request(JSONObject().put("@type", "getMe"), 30_000L)
+
+    private fun topicId(threadId: Long?, isForum: Boolean): Any {
+        if (threadId == null || threadId <= 0L) return JSONObject.NULL
+        return if (isForum) {
+            JSONObject()
+                .put("@type", "messageTopicForum")
+                .put("forum_topic_id", threadId.toInt())
+        } else {
+            JSONObject()
+                .put("@type", "messageTopicThread")
+                .put("message_thread_id", threadId)
+        }
+    }
+
+    private fun topicSummary(message: JSONObject): String {
+        val topic = message.optJSONObject("topic_id") ?: return "none"
+        val type = topic.optString("@type")
+        val value = if (type == "messageTopicForum") {
+            topic.optLong("forum_topic_id", 0L)
+        } else {
+            topic.optLong("message_thread_id", 0L)
+        }
+        return "$type:$value"
+    }
+
+    private fun sendOptions(disableNotification: Boolean, protectContent: Boolean): JSONObject {
+        return JSONObject()
+            .put("@type", "messageSendOptions")
+            .put("suggested_post_info", JSONObject.NULL)
+            .put("disable_notification", disableNotification)
+            .put("from_background", false)
+            .put("protect_content", protectContent)
+            .put("allow_paid_broadcast", false)
+            .put("paid_message_star_count", 0)
+            .put("update_order_of_installed_sticker_sets", false)
+            .put("scheduling_state", JSONObject.NULL)
+            .put("effect_id", 0)
+            .put("sending_id", 0)
+            .put("only_preview", false)
+    }
+
+    private fun publishUploadProgress() {
+        val active = uploadProgress.values
+        if (active.isEmpty()) {
+            BotRuntime.progress.value = null
+            onUploadProgress(null)
+            return
+        }
+        val total = active.sumOf { it.second }
+        val uploaded = active.sumOf { it.first }
+        val value = if (total > 0L) {
+            (uploaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        } else {
+            null
+        }
+        BotRuntime.progress.value = value
+        onUploadProgress(value)
+    }
+
+    suspend fun close() {
+        if (!destroyed.compareAndSet(false, true)) return
+        if (!stopped) {
+            try {
+                JsonClient.td_json_client_send(clientPointer, "{\"@type\":\"close\"}")
+            } catch (_: Exception) {
+            }
+            stopped = true
+            withTimeoutOrNull(5_000L) { closed.await() }
+        }
+        running.set(false)
+        runCatching { receiveThread.join(2_000L) }
+        pending.values.forEach {
+            it.completeExceptionally(TdException(-1, "TDLib closed"))
+        }
+        pending.clear()
+        messageWaiters.values.forEach {
+            it.completeExceptionally(TdException(-1, "TDLib closed"))
+        }
+        messageWaiters.clear()
+        runCatching { JsonClient.td_json_client_destroy(clientPointer) }
+    }
+}

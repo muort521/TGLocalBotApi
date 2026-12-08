@@ -1,0 +1,24 @@
+# Local machine / IDE files
+local.properties
+.gradle/
+.kotlin/
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# Build outputs
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+build-windows.log
+
+# Signing secrets — never commit these
+keystore.properties
+*.jks
+*.keystore
+签名说明.txt
+UPDATE_LOG.local.md
+scripts/

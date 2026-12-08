@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">本地 Bot API</string>
+    <string name="app_version">版本 %1$s</string>
+
+    <string name="action_back">返回</string>
+    <string name="action_settings">设置</string>
+    <string name="action_logs">日志</string>
+    <string name="action_start">启动服务</string>
+    <string name="action_stop">停止</string>
+    <string name="action_restart">重启</string>
+    <string name="action_retry">重试</string>
+    <string name="action_send_telegram">发送到 Telegram</string>
+    <string name="action_copy">复制</string>
+    <string name="action_refresh">刷新</string>
+    <string name="action_save">保存</string>
+    <string name="action_choose_folder">选择目录</string>
+    <string name="action_use_app_folder">使用应用内目录</string>
+    <string name="action_clear">清空</string>
+    <string name="toast_copied">地址已复制</string>
+    <string name="toast_saved">配置已保存</string>
+    <string name="busy_sending">正在发送…</string>
+
+    <string name="status_running">运行中</string>
+    <string name="status_stopped">已停止</string>
+    <string name="status_connecting">正在连接…</string>
+    <string name="status_error">出错</string>
+    <string name="status_connected">已连接 Telegram</string>
+    <string name="status_listening">正在监听 %1$s:%2$d</string>
+    <string name="status_not_running_hint">启动后会连接 TDLib 并监听本地 HTTP 请求。</string>
+
+    <string name="limit_badge">2 GB 本地上传</string>
+    <string name="send_limit_hint">照片超过 10 MB 会自动按文件发送；视频、文档和音频单文件最大 2 GB。</string>
+    <string name="progress_percent">%1$d%%</string>
+
+    <string name="section_send_mode">发送模式</string>
+    <string name="mode_files">发送目录文件</string>
+    <string name="mode_text">只发消息</string>
+    <string name="mode_files_desc">按文件名自然排序；2–10 个同类型文件自动组成媒体组发送。</string>
+    <string name="mode_text_desc">只读取 message.md，作为一条文本消息发送。</string>
+
+    <string name="workdir_current">工作目录</string>
+    <string name="workdir_app_default">应用内收件箱（BotInbox）</string>
+
+    <string name="conversation_title">Telegram Bot</string>
+    <string name="conversation_no_chat">尚未设置 Chat ID</string>
+    <string name="bot_avatar_letter">B</string>
+    <string name="parse_mode_label">解析模式</string>
+    <string name="parse_none">纯文本</string>
+    <string name="parse_html">HTML</string>
+    <string name="parse_markdown">MarkdownV2</string>
+    <string name="dropdown_arrow">▾</string>
+    <string name="dropdown_selected">✓ %1$s</string>
+
+    <string name="preview_files_count">目录中有 %1$d 个文件</string>
+    <string name="preview_empty_files">目录为空，只会发送 message.md 里的文案。</string>
+    <string name="preview_no_caption">未找到 message.md，将不带文案发送文件。</string>
+    <string name="preview_empty_text">未找到 message.md，无法发送文本。</string>
+    <string name="preview_caption_hint">文案会附加到最后一条媒体消息上。</string>
+
+    <string name="media_photo">图片</string>
+    <string name="media_video">视频</string>
+    <string name="media_audio">音频</string>
+    <string name="media_voice">语音</string>
+    <string name="media_video_note">圆视频</string>
+    <string name="media_animation">动图</string>
+    <string name="media_document">文件</string>
+
+    <string name="title_settings">设置</string>
+    <string name="settings_hint">凭据、网络、本地服务和发送选项都在这里；主界面只保留日常操作。</string>
+    <string name="settings_workdir_hint">工作目录在主页选择，这里设置文案文件名。</string>
+
+    <string name="section_telegram">Telegram 凭据</string>
+    <string name="field_api_id">api_id</string>
+    <string name="field_api_hash">api_hash</string>
+    <string name="field_bot_token">Bot token</string>
+    <string name="field_chat_id">Chat ID</string>
+    <string name="field_thread_id">Thread ID（可留空）</string>
+    <string name="support_api_id">TDLib 登录必填，来自 my.telegram.org。</string>
+    <string name="support_api_hash">与 api_id 配套，请妥善保管。</string>
+    <string name="support_bot_token">来自 @BotFather，例如 123456789:AAH…</string>
+    <string name="support_chat_id">数字 ID 或 @用户名。若 -100… 的 ID 提示 Chat not found，请改用公开的 @用户名。</string>
+    <string name="support_thread_id">论坛话题 ID，从 Copy Topic Link 最后一段获取；主会话留空。</string>
+    <string name="description_credentials">api_id 和 api_hash 来自 my.telegram.org，Bot token 来自 @BotFather；三者都会参与 TDLib 登录。</string>
+
+    <string name="section_network">网络</string>
+    <string name="field_proxy">代理</string>
+    <string name="proxy_none">不使用</string>
+    <string name="proxy_http">HTTP</string>
+    <string name="proxy_socks5">SOCKS5</string>
+    <string name="field_proxy_host">代理主机</string>
+    <string name="field_proxy_port">代理端口</string>
+    <string name="field_proxy_user">代理用户名（可选）</string>
+    <string name="field_proxy_password">代理密码（可选）</string>
+
+    <string name="section_server">本地服务</string>
+    <string name="field_port">监听端口</string>
+    <string name="support_port">范围 1024–65535，默认仅监听本机。</string>
+    <string name="option_bind_lan">允许局域网访问</string>
+    <string name="support_bind_lan">开启后同一 Wi-Fi 的设备可访问，请设置访问密钥。</string>
+    <string name="field_secret">本地访问密钥（可选）</string>
+    <string name="support_secret">非本机访问 /local/send 时必须提供。</string>
+
+    <string name="section_workdir">工作目录与文案</string>
+    <string name="field_caption_file">文案文件名</string>
+    <string name="support_caption_file">从工作目录中的该文件读取文案，默认 message.md。</string>
+
+    <string name="section_options">发送选项</string>
+    <string name="option_disable_notification">静默发送</string>
+    <string name="option_protect_content">保护内容</string>
+    <string name="option_move_after_send">发送后归档到 sent/</string>
+    <string name="option_auto_start">开机自动启动服务</string>
+
+    <string name="section_logs">运行日志</string>
+    <string name="logs_empty">暂无日志。</string>
+    <string name="action_copy_all">全选复制</string>
+    <string name="logs_copied">日志已复制</string>
+
+    <string name="error_credentials_required">请先填写 api_id、api_hash 和 Bot token。</string>
+    <string name="error_token_format">Bot token 应包含冒号，例如 123456:ABC…</string>
+    <string name="error_chat_required">请填写 Chat ID。</string>
+    <string name="error_port">端口必须在 1024–65535 之间。</string>
+    <string name="error_proxy_host">请填写代理主机。</string>
+    <string name="error_proxy_port">代理端口必须在 1–65535 之间。</string>
+    <string name="error_api_id">api_id 必须是数字。</string>
+    <string name="error_thread_id">Thread ID 必须是正数。</string>
+    <string name="error_chat_missing">未配置 Chat ID。</string>
+    <string name="error_workdir_empty">工作目录为空，且未找到 message.md。</string>
+    <string name="error_message_empty">message.md 为空，没有可发送的文本。</string>
+    <string name="error_tdlib_start">TDLib 未能启动，请检查网络、代理和凭据。</string>
+
+    <string name="status_scanning">正在扫描工作目录…</string>
+    <string name="status_sending_file">正在通过 %2$s 发送 %1$s…</string>
+    <string name="status_sending_batch">正在发送第 %1$d/%2$d 条媒体消息（%3$d 个文件）…</string>
+    <string name="status_sending_text">正在将文案作为文本消息发送…</string>
+    <string name="status_send_done">已发送 %1$d 个文件，共 %2$d 条媒体消息</string>
+    <string name="status_send_failed">发送失败：%1$s</string>
+    <string name="status_text_only">已将文案作为文本消息发送</string>
+
+    <string name="notification_channel_service">Bot 服务</string>
+    <string name="notification_title_server">本地 Bot API</string>
+    <string name="notification_text_idle">正在准备服务</string>
+    <string name="notification_text_connecting">正在连接 Telegram…</string>
+    <string name="notification_text_connected">已连接 Telegram</string>
+    <string name="notification_text_running">正在监听端口 %1$d</string>
+    <string name="notification_text_error">服务错误：%1$s</string>
+    <string name="notification_title_sending">正在发送文件</string>
+    <string name="notification_text_scanning">正在扫描工作目录…</string>
+    <string name="notification_text_uploading">正在上传 %1$d%%</string>
+    <string name="notification_action_stop">停止</string>
+    <string name="notification_action_send">立即发送</string>
+
+    <string name="description_tdlib">TDLib MTProto 直连：api_id 和 api_hash 真正参与登录，不再受云 Bot API 50 MB 限制。</string>
+</resources>
