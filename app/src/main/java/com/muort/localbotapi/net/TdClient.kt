@@ -27,9 +27,11 @@ class TdException(val code: Int, message: String) : Exception(message)
 class TdClient(
     private val context: Context,
     private val config: BotConfig,
+    private val sessionKey: String? = null,
     private val onUploadProgress: (Float?) -> Unit = {}
 ) {
     private val clientPointer: Long
+    private val storageRoot: File
     private val running = AtomicBoolean(true)
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val messageWaiters = ConcurrentHashMap<Long, CompletableDeferred<Unit>>()
@@ -52,7 +54,7 @@ class TdClient(
     @Volatile private var lastError: String? = null
 
     init {
-        prepareStorage()
+        storageRoot = prepareStorage()
         clientPointer = try {
             JsonClient.td_json_client_create()
         } catch (t: Throwable) {
@@ -80,17 +82,54 @@ class TdClient(
      * Rebuilds the local TDLib database when the bot identity changes. Otherwise an old
      * authorized session would silently ignore a newly entered bot token.
      */
-    private fun prepareStorage() {
-        val root = File(context.filesDir, "tdlib")
-        val marker = File(context.filesDir, "tdlib.identity")
+    private fun prepareStorage(): File {
         val identity = "${config.apiId.trim()}:${config.apiHash.trim()}:${config.botToken.trim()}"
-        val oldIdentity = runCatching { marker.readText() }.getOrNull()
-        if (oldIdentity != null && oldIdentity != identity) {
-            root.deleteRecursively()
+        val root = if (sessionKey.isNullOrBlank()) {
+            File(context.filesDir, "tdlib")
+        } else {
+            File(context.filesDir, "tdlib_sessions/${sanitizeSessionKey(sessionKey)}")
+        }
+
+        if (!sessionKey.isNullOrBlank()) {
+            migrateLegacyStorage(root, identity)
         }
         root.mkdirs()
+
+        val marker = File(root, ".identity")
+        val oldIdentity = runCatching { marker.readText() }.getOrNull()
+        if (oldIdentity != null && oldIdentity != identity) {
+            // Same bot profile but the token/api credentials changed: the old TDLib
+            // authorization is no longer valid and must not be reused.
+            root.deleteRecursively()
+            root.mkdirs()
+        }
         runCatching { marker.writeText(identity) }
+        return root
     }
+
+    private fun migrateLegacyStorage(root: File, identity: String) {
+        if (root.exists()) return
+        val legacyRoot = File(context.filesDir, "tdlib")
+        val legacyMarker = File(context.filesDir, "tdlib.identity")
+        if (!legacyRoot.exists() || !legacyMarker.exists()) return
+        val oldIdentity = runCatching { legacyMarker.readText() }.getOrNull()
+        if (oldIdentity != identity) return
+
+        root.parentFile?.mkdirs()
+        val moved = runCatching { legacyRoot.renameTo(root) }.getOrDefault(false)
+        if (!moved) {
+            runCatching {
+                legacyRoot.copyRecursively(root, overwrite = true)
+                legacyRoot.deleteRecursively()
+                legacyMarker.delete()
+            }
+        } else {
+            runCatching { legacyMarker.delete() }
+        }
+    }
+
+    private fun sanitizeSessionKey(value: String): String =
+        value.replace(Regex("[^A-Za-z0-9._-]"), "_")
 
     private fun receiveLoop() {
         while (running.get()) {
@@ -223,9 +262,8 @@ class TdClient(
         if (paramsSent) return
         paramsSent = true
 
-        val root = File(context.filesDir, "tdlib")
-        val database = File(root, "database").apply { mkdirs() }
-        val files = File(root, "files").apply { mkdirs() }
+        val database = File(storageRoot, "database").apply { mkdirs() }
+        val files = File(storageRoot, "files").apply { mkdirs() }
         val apiId = config.apiIdNumber
         if (apiId == null) {
             lastError = "api_id is invalid"

@@ -1,5 +1,6 @@
 package com.muort.localbotapi.core
 
+import com.muort.localbotapi.config.ResolvedTarget
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
@@ -18,6 +19,7 @@ object BotRuntime {
     val progress = MutableStateFlow<Float?>(null)
     val statusText = MutableStateFlow("")
     val logs = MutableStateFlow<List<String>>(emptyList())
+    val activeTarget = MutableStateFlow<ResolvedTarget?>(null)
 
     fun log(message: String) {
         val stamp = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())

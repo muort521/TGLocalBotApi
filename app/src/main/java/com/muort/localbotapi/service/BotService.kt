@@ -7,12 +7,17 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationManagerCompat
 import com.muort.localbotapi.R
+import com.muort.localbotapi.config.ActiveSelection
+import com.muort.localbotapi.config.AppConfigV2
 import com.muort.localbotapi.config.BotConfig
 import com.muort.localbotapi.config.ConfigStore
+import com.muort.localbotapi.config.ResolvedTarget
 import com.muort.localbotapi.core.BotRuntime
 import com.muort.localbotapi.core.NotificationHelper
+import com.muort.localbotapi.data.ChatJournal
 import com.muort.localbotapi.net.TdClient
 import com.muort.localbotapi.server.LocalBotServer
+import com.muort.localbotapi.work.ManualSender
 import com.muort.localbotapi.work.WorkDir
 import com.muort.localbotapi.work.WorkDirSender
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +30,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.File
 
 class BotService : Service() {
 
@@ -33,6 +39,13 @@ class BotService : Service() {
         const val ACTION_STOP = "com.muort.localbotapi.action.STOP"
         const val ACTION_SEND = "com.muort.localbotapi.action.SEND"
         const val ACTION_RESTART = "com.muort.localbotapi.action.RESTART"
+        const val ACTION_SELECT_TARGET = "com.muort.localbotapi.action.SELECT_TARGET"
+
+        const val EXTRA_CREDENTIAL_ID = "credential_id"
+        const val EXTRA_BOT_ID = "bot_id"
+        const val EXTRA_CHAT_ID = "chat_id"
+        const val EXTRA_THREAD_ID = "thread_id"
+        const val EXTRA_SEND_REQUEST = "send_request"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -81,19 +94,44 @@ class BotService : Service() {
                     getString(R.string.notification_title_sending),
                     getString(R.string.notification_text_scanning)
                 )
+                val requestJson = intent?.getStringExtra(EXTRA_SEND_REQUEST)
                 scope.launch {
-                    var activeClient: TdClient? = null
-                    serviceMutex.withLock {
-                        activeClient = ensureTdClientInternal(store.load())
-                    }
-                    if (activeClient != null) {
-                        performSend(activeClient!!)
+                    if (!requestJson.isNullOrBlank()) {
+                        performManualSend(requestJson)
+                    } else {
+                        var activeClient: TdClient? = null
+                        serviceMutex.withLock {
+                            val app = store.loadApp()
+                            val target = app.resolveTarget()
+                            activeClient = if (target != null) {
+                                ensureTdClientInternal(
+                                    app.toRuntimeConfig(target),
+                                    target.sessionKey
+                                )
+                            } else {
+                                null
+                            }
+                        }
+                        if (activeClient != null) {
+                            performSend(activeClient!!)
+                        }
                     }
                     if (server == null) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }
                 }
+            }
+
+            ACTION_SELECT_TARGET -> {
+                scope.launch {
+                    serviceMutex.withLock {
+                        sendMutex.withLock {
+                            selectTargetInternal(intent)
+                        }
+                    }
+                }
+                return START_NOT_STICKY
             }
 
             ACTION_RESTART -> {
@@ -136,39 +174,47 @@ class BotService : Service() {
         }
         BotRuntime.serviceActive.value = false
         BotRuntime.serviceState.value = BotRuntime.ServiceState.STOPPED
+        BotRuntime.activeTarget.value = null
         scope.cancel()
         super.onDestroy()
     }
 
     private suspend fun startServerInternal() {
-        if (server != null) {
-            BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
-            updateNotification(
-                getString(R.string.notification_title_server),
-                getString(R.string.notification_text_running, store.load().portNumber)
-            )
+        val app = store.loadApp()
+        val target = app.resolveTarget()
+        if (target == null) {
+            failService(getString(R.string.error_no_target))
             return
         }
-
-        val config = store.load()
+        val config = app.toRuntimeConfig(target)
         val validationError = validate(config)
         if (validationError != null) {
             failService(validationError)
             return
         }
 
-        BotRuntime.serviceState.value = BotRuntime.ServiceState.CONNECTING
+        val client = ensureTdClientInternal(config, target.sessionKey)
+        if (client == null) {
+            failService(tdClient?.lastError() ?: getString(R.string.error_tdlib_start))
+            return
+        }
+        BotRuntime.activeTarget.value = target
+
+        if (server != null && tdClient?.isReady == true && tdKey == target.sessionKey) {
+            BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
+            updateNotification(
+                getString(R.string.notification_title_server),
+                getString(R.string.notification_text_running, config.portNumber)
+            )
+            return
+        }
+
+        BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
         BotRuntime.setStatus(getString(R.string.status_connecting))
         updateNotification(
             getString(R.string.notification_title_server),
             getString(R.string.notification_text_connecting)
         )
-
-        val client = ensureTdClientInternal(config)
-        if (client == null) {
-            failService(tdClient?.lastError() ?: getString(R.string.error_tdlib_start))
-            return
-        }
 
         val host = if (config.bindLan) "0.0.0.0" else "127.0.0.1"
         val port = config.portNumber
@@ -178,6 +224,7 @@ class BotService : Service() {
                 port = port,
                 context = this,
                 configProvider = { store.load() },
+                appConfigProvider = { store.loadApp() },
                 workDirProvider = { WorkDir(this, store.load()) },
                 tdProvider = { tdClient },
                 sendWorkingDir = { sendNowBlocking() }
@@ -198,24 +245,113 @@ class BotService : Service() {
         }
     }
 
-    private suspend fun ensureTdClientInternal(config: BotConfig): TdClient? {
-        val key = "${config.apiId.trim()}|${config.apiHash.trim()}|${config.botToken.trim()}"
+    private suspend fun selectTargetInternal(intent: Intent?) {
+        val selection = ActiveSelection(
+            credentialId = intent?.getStringExtra(EXTRA_CREDENTIAL_ID)?.takeIf { it.isNotBlank() },
+            botId = intent?.getStringExtra(EXTRA_BOT_ID)?.takeIf { it.isNotBlank() },
+            chatId = intent?.getStringExtra(EXTRA_CHAT_ID)?.takeIf { it.isNotBlank() },
+            threadId = intent?.getStringExtra(EXTRA_THREAD_ID)?.takeIf { it.isNotBlank() }
+        )
+        if (!selection.isComplete) {
+            BotRuntime.setStatus(getString(R.string.error_no_target))
+            return
+        }
+
+        val app = store.loadApp()
+        val nextApp = app.withSelection(selection)
+        val target = nextApp.resolveTarget()
+        if (target == null) {
+            BotRuntime.setStatus(getString(R.string.error_no_target))
+            return
+        }
+
+        if (!BotRuntime.serviceActive.value) {
+            store.saveApp(nextApp)
+            BotRuntime.activeTarget.value = target
+            BotRuntime.setStatus(getString(R.string.status_connected))
+            return
+        }
+
+        if (tdClient?.isReady == true && tdKey == target.sessionKey) {
+            store.saveApp(nextApp)
+            BotRuntime.activeTarget.value = target
+            BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
+            BotRuntime.setStatus(getString(R.string.status_connected))
+            return
+        }
+
+        val config = nextApp.toRuntimeConfig(target)
+        val error = validate(config)
+        if (error != null) {
+            BotRuntime.serviceState.value = BotRuntime.ServiceState.ERROR
+            BotRuntime.setStatus(error)
+            return
+        }
+
+        BotRuntime.serviceState.value = BotRuntime.ServiceState.CONNECTING
+        BotRuntime.setStatus(getString(R.string.status_switching, target.bot.label.ifBlank { target.bot.username ?: "Bot" }))
+        updateNotification(
+            getString(R.string.notification_title_server),
+            getString(R.string.notification_text_connecting)
+        )
+
+        val newClient = createTdClientInternal(config, target.sessionKey)
+        if (newClient == null) {
+            val reason = tdClient?.lastError() ?: getString(R.string.error_tdlib_start)
+            BotRuntime.log("Target switch failed: $reason")
+            val previous = BotRuntime.activeTarget.value
+            if (previous != null) {
+                store.saveApp(store.loadApp().withSelection(previous.selection()))
+                BotRuntime.activeTarget.value = previous
+            }
+            BotRuntime.serviceState.value = if (tdClient?.isReady == true) {
+                BotRuntime.ServiceState.RUNNING
+            } else {
+                BotRuntime.ServiceState.ERROR
+            }
+            BotRuntime.setStatus(getString(R.string.status_switch_failed, reason))
+            return
+        }
+
+        runCatching { tdClient?.close() }
+        tdClient = newClient
+        tdKey = target.sessionKey
+        store.saveApp(nextApp)
+        BotRuntime.activeTarget.value = target
+        BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
+        BotRuntime.setStatus(getString(R.string.status_connected))
+        updateNotification(
+            getString(R.string.notification_title_server),
+            getString(R.string.notification_text_running, config.portNumber)
+        )
+        BotRuntime.log("Active target switched to ${target.credential.label} / ${target.bot.label} / ${target.chat.label} / ${target.thread.label}")
+    }
+
+    private suspend fun ensureTdClientInternal(config: BotConfig, key: String): TdClient? {
         val existing = tdClient
         if (existing != null && tdKey == key && existing.isReady) return existing
 
-        existing?.let {
-            runCatching { it.close() }
-        }
-        tdClient = null
-        tdKey = null
-        lastProgressPercent = -1
+        val newClient = createTdClientInternal(config, key) ?: return null
+        existing?.let { runCatching { it.close() } }
+        tdClient = newClient
+        tdKey = key
+        BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
+        BotRuntime.setStatus(getString(R.string.status_connected))
+        updateNotification(
+            getString(R.string.notification_title_server),
+            getString(R.string.notification_text_connected)
+        )
+        return newClient
+    }
 
+    private suspend fun createTdClientInternal(config: BotConfig, key: String): TdClient? {
+        lastProgressPercent = -1
         BotRuntime.serviceState.value = BotRuntime.ServiceState.CONNECTING
         BotRuntime.setStatus(getString(R.string.status_connecting))
         BotRuntime.progress.value = null
 
         val client = try {
-            TdClient(this, config) { progress ->
+            TdClient(this, config, sessionKey = key) { progress ->
                 BotRuntime.progress.value = progress
                 if (progress != null) {
                     val percent = (progress * 100f).toInt().coerceIn(0, 100)
@@ -245,15 +381,6 @@ class BotService : Service() {
             BotRuntime.setStatus(getString(R.string.status_send_failed, reason))
             return null
         }
-
-        tdClient = client
-        tdKey = key
-        BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
-        BotRuntime.setStatus(getString(R.string.status_connected))
-        updateNotification(
-            getString(R.string.notification_title_server),
-            getString(R.string.notification_text_connected)
-        )
         return client
     }
 
@@ -288,6 +415,7 @@ class BotService : Service() {
         }
         tdClient = null
         tdKey = null
+        BotRuntime.activeTarget.value = null
 
         BotRuntime.progress.value = null
         BotRuntime.serviceState.value = BotRuntime.ServiceState.STOPPED
@@ -336,6 +464,91 @@ class BotService : Service() {
                 BotRuntime.progress.value = null
             }
         }
+    }
+
+    private suspend fun performManualSend(raw: String) {
+        val request = try {
+            SendRequest.fromJson(raw)
+        } catch (e: Exception) {
+            BotRuntime.setStatus(getString(R.string.status_send_failed, e.message ?: "Invalid request"))
+            return
+        }
+
+        sendMutex.withLock {
+            BotRuntime.busy.value = true
+            try {
+                val app = store.loadApp()
+                val target = app.resolveTarget()
+                    ?: throw IllegalStateException(getString(R.string.error_no_target))
+
+                val active = target.selectionMatches(request.target)
+                if (!active) {
+                    throw IllegalStateException(getString(R.string.error_target_changed))
+                }
+
+                val config = app.toRuntimeConfig(target)
+                validate(config)?.let { throw IllegalStateException(it) }
+
+                val client = if (tdClient?.isReady == true && tdKey == target.sessionKey) {
+                    tdClient!!
+                } else {
+                    ensureTdClientInternal(config, target.sessionKey)
+                        ?: throw IllegalStateException(
+                            tdClient?.lastError() ?: getString(R.string.error_tdlib_start)
+                        )
+                }
+                BotRuntime.activeTarget.value = target
+
+                val sender = ManualSender(this@BotService, config, client, target)
+                val summary = sender.send(request) { progress ->
+                    BotRuntime.setStatus(progress)
+                    updateNotification(getString(R.string.notification_title_sending), progress)
+                }
+
+                ChatJournal.append(this@BotService, target, request, "sent")
+                val resultText = if (summary.textMessage && summary.files == 0) {
+                    getString(R.string.status_text_only)
+                } else {
+                    getString(R.string.status_send_done, summary.files, summary.albums)
+                }
+                BotRuntime.setStatus(resultText)
+                BotRuntime.log(resultText)
+                if (server != null) {
+                    updateNotification(
+                        getString(R.string.notification_title_server),
+                        getString(R.string.notification_text_running, config.portNumber)
+                    )
+                } else {
+                    updateNotification(getString(R.string.notification_title_server), resultText)
+                }
+            } catch (e: Exception) {
+                val message = e.message ?: "unknown error"
+                BotRuntime.log("Manual send failed: $message")
+                BotRuntime.setStatus(getString(R.string.status_send_failed, message))
+                updateNotification(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_error, message)
+                )
+                val app = store.loadApp()
+                app.resolveTarget()?.let { target ->
+                    ChatJournal.append(this@BotService, target, request, "failed", message)
+                }
+            } finally {
+                request.items.filter { it.source == "staged" }.forEach { item ->
+                    runCatching { File(item.path).parentFile?.deleteRecursively() }
+                }
+                BotRuntime.busy.value = false
+                BotRuntime.progress.value = null
+            }
+        }
+    }
+
+    private fun ResolvedTarget.selectionMatches(other: ActiveSelection): Boolean {
+        if (!other.isComplete) return true
+        return other.credentialId == credential.id &&
+            other.botId == bot.id &&
+            other.chatId == chat.id &&
+            other.threadId == thread.id
     }
 
     private fun sendNowBlocking(): JSONObject = runBlocking {

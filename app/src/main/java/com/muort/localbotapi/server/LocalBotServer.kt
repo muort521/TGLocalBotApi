@@ -2,6 +2,7 @@ package com.muort.localbotapi.server
 
 import android.content.Context
 import com.muort.localbotapi.BuildConfig
+import com.muort.localbotapi.config.AppConfigV2
 import com.muort.localbotapi.config.BotConfig
 import com.muort.localbotapi.core.BotRuntime
 import com.muort.localbotapi.net.SendTarget
@@ -25,6 +26,7 @@ class LocalBotServer(
     port: Int,
     private val context: Context,
     private val configProvider: () -> BotConfig,
+    private val appConfigProvider: () -> AppConfigV2,
     private val workDirProvider: () -> WorkDir,
     private val tdProvider: () -> TdClient?,
     private val sendWorkingDir: () -> JSONObject
@@ -43,6 +45,17 @@ class LocalBotServer(
             }
 
             val uri = session.uri ?: "/"
+            if (BotRuntime.serviceState.value == BotRuntime.ServiceState.CONNECTING &&
+                (uri == "/local/send" || uri.startsWith("/bot"))
+            ) {
+                return jsonResponse(
+                    Response.Status.SERVICE_UNAVAILABLE,
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error_code", 503)
+                        .put("description", "bot_switch_in_progress: the active bot is reconnecting")
+                )
+            }
             when {
                 uri == "/" || uri == "/health" -> handleHealth()
                 uri == "/local/send" -> handleLocalSend(session)
@@ -57,6 +70,7 @@ class LocalBotServer(
 
     private fun handleHealth(): Response {
         val config = configProvider()
+        val target = BotRuntime.activeTarget.value
         val body = JSONObject()
             .put("ok", true)
             .put("name", "Local Bot API")
@@ -66,6 +80,23 @@ class LocalBotServer(
             .put("workDir", workDirProvider().displayName)
             .put("tdlibReady", tdProvider()?.isReady == true)
             .put("serverRunning", true)
+            .put("activeBot", JSONObject().apply {
+                if (target == null) {
+                    put("configured", false)
+                } else {
+                    put("configured", true)
+                    put("credential", target.credential.label)
+                    put("credentialId", target.credential.id)
+                    put("bot", target.bot.label.ifBlank { target.bot.username ?: "" })
+                    put("botId", target.bot.id)
+                    put("botUsername", target.bot.username ?: JSONObject.NULL)
+                    put("chat", target.chat.label)
+                    put("chatId", target.chat.chatId)
+                    put("chatProfileId", target.chat.id)
+                    put("threadId", target.thread.threadId ?: JSONObject.NULL)
+                    put("threadProfileId", target.thread.id)
+                }
+            })
         return jsonResponse(Response.Status.OK, body)
     }
 
@@ -117,6 +148,19 @@ class LocalBotServer(
         val method = path.substringAfter('/', "")
 
         if (!constantTimeEquals(token, config.botToken.trim())) {
+            val known = appConfigProvider().credentials.any { credential ->
+                credential.bots.any { it.token.trim() == token }
+            }
+            if (known) {
+                return jsonResponse(
+                    Response.Status.SERVICE_UNAVAILABLE,
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error_code", 503)
+                        .put("description", "bot_not_active: this token is configured but is not the active bot")
+                        .put("activeBotTokenSuffix", config.botToken.takeLast(4))
+                )
+            }
             return errorResponse(Response.Status.UNAUTHORIZED, 401, "Unauthorized")
         }
         if (method.isBlank()) {
