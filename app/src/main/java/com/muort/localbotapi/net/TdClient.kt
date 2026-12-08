@@ -6,8 +6,17 @@ import com.muort.localbotapi.BuildConfig
 import com.muort.localbotapi.config.BotConfig
 import com.muort.localbotapi.config.ProxyMode
 import com.muort.localbotapi.core.BotRuntime
+import com.muort.localbotapi.data.LiveChatMessage
+import com.muort.localbotapi.data.LoadedHistory
+import com.muort.localbotapi.data.TelegramMessage
 import io.github.up9cloud.td.JsonClient
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -42,6 +51,9 @@ class TdClient(
     private val closed = CompletableDeferred<Unit>()
     private val destroyed = AtomicBoolean(false)
     private val chatCache = ConcurrentHashMap<String, ChatTarget>()
+    private val senderNames = ConcurrentHashMap<String, String>()
+    private val liveQueue = Channel<JSONObject>(Channel.UNLIMITED)
+    private val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val receiveThread: Thread
 
     private data class ChatTarget(val id: Long, val isForum: Boolean)
@@ -64,6 +76,14 @@ class TdClient(
             throw TdException(-1, "TDLib client could not be created")
         }
         receiveThread = Thread({ receiveLoop() }, "tdlib-receive")
+        liveScope.launch {
+            for (message in liveQueue) {
+                val parsed = runCatching { toTelegramMessage(message) }.getOrNull() ?: continue
+                BotRuntime.liveMessages.tryEmit(
+                    LiveChatMessage(sessionKey = sessionKey.orEmpty(), message = parsed)
+                )
+            }
+        }
     }
 
     val isReady: Boolean get() = authorized && !stopped
@@ -160,6 +180,10 @@ class TdClient(
                 handleAuthorizationState(state)
             }
 
+            "updateNewMessage", "updateNewChannelMessage" -> {
+                json.optJSONObject("message")?.let { liveQueue.trySend(it) }
+            }
+
             "updateMessageSendSucceeded" -> {
                 val oldId = json.optLong("old_message_id", 0L)
                 if (oldId != 0L) {
@@ -167,6 +191,9 @@ class TdClient(
                     messageWaiters.remove(oldId)?.complete(Unit)
                     failedMessages.remove(oldId)
                 }
+                // Bots don't receive updateNewMessage for their own outgoing
+                // messages, so feed the completed message into the live stream.
+                json.optJSONObject("message")?.let { liveQueue.trySend(it) }
             }
 
             "updateMessageSendFailed" -> {
@@ -374,6 +401,207 @@ class TdClient(
     }
 
     suspend fun resolveChat(raw: String): Long = resolveTarget(raw).id
+
+    /**
+     * Reads real Telegram history for the requested chat/thread.
+     *
+     * Forum topics use getForumTopicHistory; comment threads use
+     * getMessageThreadHistory. Both have fallbacks so an older TDLib build can
+     * still show whatever is available from getChatHistory.
+     */
+    suspend fun loadHistory(chatRaw: String, threadId: Long?, limit: Int = 60): LoadedHistory {
+        val chat = resolveTarget(chatRaw)
+        val raw = try {
+            fetchMessages(chat, threadId, limit.coerceIn(1, 100))
+        } catch (e: TdException) {
+            BotRuntime.log("TDLib history unavailable: ${e.message}")
+            return LoadedHistory(chat.id, emptyList(), restricted = true)
+        }
+        val messages = raw
+            .sortedBy { it.optLong("id", 0L) }
+            .map { toTelegramMessage(it) }
+        return LoadedHistory(chat.id, messages)
+    }
+
+    private suspend fun fetchMessages(
+        chat: ChatTarget,
+        threadId: Long?,
+        limit: Int
+    ): List<JSONObject> {
+        val requestBase = JSONObject()
+            .put("chat_id", chat.id)
+            .put("from_message_id", 0L)
+            .put("offset", 0)
+            .put("limit", limit)
+
+        if (threadId != null && chat.isForum) {
+            try {
+                val result = request(
+                    JSONObject(requestBase.toString())
+                        .put("@type", "getForumTopicHistory")
+                        .put("forum_topic_id", threadId),
+                    30_000L
+                )
+                val messages = result.optJSONArray("messages").orEmptyObjects()
+                if (messages.isNotEmpty()) {
+                    BotRuntime.log("Loaded ${messages.size} forum topic messages (topic $threadId)")
+                    return messages
+                }
+            } catch (e: TdException) {
+                BotRuntime.log("getForumTopicHistory failed: ${e.message}")
+            }
+        }
+
+        if (threadId != null) {
+            try {
+                val result = request(
+                    JSONObject(requestBase.toString())
+                        .put("@type", "getMessageThreadHistory")
+                        .put("message_id", threadId),
+                    30_000L
+                )
+                val messages = result.optJSONArray("messages").orEmptyObjects()
+                if (messages.isNotEmpty()) {
+                    BotRuntime.log("Loaded ${messages.size} message thread messages (thread $threadId)")
+                    return messages
+                }
+            } catch (e: TdException) {
+                BotRuntime.log("getMessageThreadHistory failed: ${e.message}")
+            }
+        }
+
+        // Bot sessions cannot use getChatHistory/searchChatMessages, but try
+        // both before falling back to an empty live-only stream. Some TDLib
+        // builds expose search even when direct history is blocked.
+        try {
+            val search = JSONObject()
+                .put("@type", "searchChatMessages")
+                .put("chat_id", chat.id)
+                .put("query", "")
+                .put("from_message_id", 0L)
+                .put("offset", 0)
+                .put("limit", limit)
+                .put("filter", JSONObject.NULL)
+                .put("message_thread_id", threadId ?: 0L)
+            val result = request(search, 30_000L)
+            val messages = result.optJSONArray("messages").orEmptyObjects()
+            if (messages.isNotEmpty()) {
+                BotRuntime.log("Loaded ${messages.size} messages through searchChatMessages")
+                return messages
+            }
+        } catch (e: TdException) {
+            BotRuntime.log("searchChatMessages failed: ${e.message}")
+        }
+
+        try {
+            val result = request(
+                JSONObject(requestBase.toString())
+                    .put("@type", "getChatHistory")
+                    .put("only_local", true),
+                30_000L
+            )
+            val messages = result.optJSONArray("messages").orEmptyObjects()
+            if (messages.isNotEmpty()) {
+                BotRuntime.log("Loaded ${messages.size} local-only chat history messages")
+                return messages
+            }
+        } catch (e: TdException) {
+            BotRuntime.log("Local-only getChatHistory failed: ${e.message}")
+        }
+
+        val result = request(
+            JSONObject(requestBase.toString()).put("@type", "getChatHistory"),
+            30_000L
+        )
+        val all = result.optJSONArray("messages").orEmptyObjects()
+        val filtered = if (threadId != null) {
+            all.filter { it.optLong("message_thread_id", 0L) == threadId }
+        } else if (chat.isForum) {
+            // The main thread of a forum is the General topic (topic id 1).
+            all.filter {
+                val thread = it.optLong("message_thread_id", 0L)
+                thread == 0L || thread == 1L
+            }
+        } else {
+            all
+        }
+        BotRuntime.log("Loaded ${filtered.size} chat history messages (chat ${chat.id})")
+        return filtered
+    }
+
+    private fun JSONArray?.orEmptyObjects(): List<JSONObject> {
+        if (this == null) return emptyList()
+        val result = ArrayList<JSONObject>(length())
+        for (index in 0 until length()) {
+            optJSONObject(index)?.let(result::add)
+        }
+        return result
+    }
+
+    private suspend fun toTelegramMessage(message: JSONObject): TelegramMessage {
+        val sender = resolveSenderName(message)
+        return TelegramMessage.fromJson(message, sender)
+    }
+
+    private suspend fun resolveSenderName(message: JSONObject): String {
+        val signature = message.optString("author_signature").trim()
+        if (signature.isNotEmpty()) return signature
+
+        val sender = message.optJSONObject("sender_id") ?: return ""
+        val type = sender.optString("@type")
+        val id = when (type) {
+            "messageSenderUser" -> sender.optLong("user_id", 0L)
+            "messageSenderChat" -> sender.optLong("chat_id", 0L)
+            else -> 0L
+        }
+        if (id == 0L) return ""
+        val cacheKey = "$type:$id"
+        senderNames[cacheKey]?.let { return it }
+
+        val name = when (type) {
+            "messageSenderUser" -> {
+                val user = try {
+                    request(
+                        JSONObject()
+                            .put("@type", "getUser")
+                            .put("user_id", id),
+                        15_000L
+                    )
+                } catch (_: TdException) {
+                    null
+                }
+                val first = user?.optString("first_name").orEmpty().trim()
+                val last = user?.optString("last_name").orEmpty().trim()
+                listOf(first, last).filter { it.isNotEmpty() }.joinToString(" ")
+                    .ifBlank {
+                        user?.optJSONObject("usernames")
+                            ?.optJSONArray("active_usernames")
+                            ?.optString(0)
+                            .orEmpty()
+                    }
+            }
+
+            "messageSenderChat" -> {
+                val chat = try {
+                    request(
+                        JSONObject()
+                            .put("@type", "getChat")
+                            .put("chat_id", id),
+                        15_000L
+                    )
+                } catch (_: TdException) {
+                    null
+                }
+                chat?.optString("title").orEmpty().trim()
+                    .ifBlank { chat?.optString("username").orEmpty().trim() }
+            }
+
+            "messageSenderHidden" -> ""
+            else -> ""
+        }
+        if (name.isNotBlank()) senderNames[cacheKey] = name
+        return name
+    }
 
     private suspend fun resolveTarget(raw: String): ChatTarget {
         val trimmed = raw.trim()
@@ -602,6 +830,8 @@ class TdClient(
         }
         running.set(false)
         runCatching { receiveThread.join(2_000L) }
+        liveQueue.close()
+        liveScope.cancel()
         pending.values.forEach {
             it.completeExceptionally(TdException(-1, "TDLib closed"))
         }

@@ -2,10 +2,12 @@ package com.muort.localbotapi.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -42,11 +45,13 @@ import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -73,6 +78,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -91,9 +97,8 @@ import com.muort.localbotapi.config.AppConfigV2
 import com.muort.localbotapi.config.ConfigStore
 import com.muort.localbotapi.config.ResolvedTarget
 import com.muort.localbotapi.core.BotRuntime
-import com.muort.localbotapi.data.ChatJournal
-import com.muort.localbotapi.data.JournalAttachment
-import com.muort.localbotapi.data.JournalEntry
+import com.muort.localbotapi.data.ChatHistorySnapshot
+import com.muort.localbotapi.data.TelegramMessage
 import com.muort.localbotapi.service.BotService
 import com.muort.localbotapi.service.SendRequest
 import com.muort.localbotapi.service.SendRequestItem
@@ -104,6 +109,8 @@ import com.muort.localbotapi.work.formatBytes
 import com.muort.localbotapi.work.scanDirectory
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
 import java.util.UUID
 
 private enum class MainPage { CHAT, SETTINGS, TARGETS, LOGS }
@@ -118,6 +125,22 @@ fun MainScreen() {
     var appConfig by remember { mutableStateOf(store.loadApp()) }
     var page by remember { mutableStateOf(MainPage.CHAT) }
     var targetsParent by remember { mutableStateOf(MainPage.CHAT) }
+    var logsParent by remember { mutableStateOf(MainPage.CHAT) }
+
+    fun navigateBack() {
+        when (page) {
+            MainPage.SETTINGS -> {
+                appConfig = store.loadApp()
+                page = MainPage.CHAT
+            }
+            MainPage.TARGETS -> {
+                appConfig = store.loadApp()
+                page = targetsParent
+            }
+            MainPage.LOGS -> page = logsParent
+            MainPage.CHAT -> Unit
+        }
+    }
 
     fun sendServiceAction(action: String, selection: ActiveSelection? = null) {
         val intent = Intent(context, BotService::class.java).setAction(action)
@@ -143,46 +166,55 @@ fun MainScreen() {
     }
 
     Box(Modifier.fillMaxSize()) {
-        when (page) {
-            MainPage.CHAT -> ChatWorkspace(
-                appConfig = appConfig,
-                onConfigChanged = { appConfig = it },
-                onSelectTarget = ::selectTarget,
-                onOpenSettings = { page = MainPage.SETTINGS },
-                onOpenTargets = {
-                    targetsParent = MainPage.CHAT
-                    page = MainPage.TARGETS
-                },
-                onOpenLogs = { page = MainPage.LOGS }
-            )
+        BackHandler(enabled = page != MainPage.CHAT) { navigateBack() }
+        BackSwipeBox(
+            enabled = page != MainPage.CHAT,
+            onBack = ::navigateBack
+        ) {
+            when (page) {
+                MainPage.CHAT -> ChatWorkspace(
+                    appConfig = appConfig,
+                    onConfigChanged = { appConfig = it },
+                    onSelectTarget = ::selectTarget,
+                    onOpenSettings = { page = MainPage.SETTINGS },
+                    onOpenTargets = {
+                        targetsParent = MainPage.CHAT
+                        page = MainPage.TARGETS
+                    },
+                    onOpenLogs = {
+                        logsParent = MainPage.CHAT
+                        page = MainPage.LOGS
+                    }
+                )
 
-            MainPage.SETTINGS -> SettingsScreen(
-                appConfig = appConfig,
-                onBack = {
-                    appConfig = store.loadApp()
-                    page = MainPage.CHAT
-                },
-                onOpenTargets = {
-                    targetsParent = MainPage.SETTINGS
-                    page = MainPage.TARGETS
-                },
-                onOpenLogs = { page = MainPage.LOGS },
-                onConfigChanged = { appConfig = it }
-            )
+                MainPage.SETTINGS -> SettingsScreen(
+                    appConfig = appConfig,
+                    onBack = ::navigateBack,
+                    onOpenTargets = {
+                        targetsParent = MainPage.SETTINGS
+                        page = MainPage.TARGETS
+                    },
+                    onOpenLogs = {
+                        logsParent = MainPage.SETTINGS
+                        page = MainPage.LOGS
+                    },
+                    onConfigChanged = { appConfig = it }
+                )
 
-            MainPage.TARGETS -> TargetsScreen(
-                appConfig = appConfig,
-                onBack = {
-                    appConfig = store.loadApp()
-                    page = targetsParent
-                },
-                onConfigChanged = { appConfig = it },
-                onSelectTarget = ::selectTarget
-            )
+                MainPage.TARGETS -> TargetsScreen(
+                    appConfig = appConfig,
+                    onBack = ::navigateBack,
+                    onConfigChanged = { appConfig = it },
+                    onSelectTarget = ::selectTarget
+                )
 
-            MainPage.LOGS -> LogsScreen(
-                onBack = { page = if (targetsParent == MainPage.SETTINGS) MainPage.SETTINGS else MainPage.CHAT }
-            )
+                MainPage.LOGS -> LogsScreen(
+                    onBack = {
+                        appConfig = store.loadApp()
+                        page = logsParent
+                    }
+                )
+            }
         }
 
         val density = LocalDensity.current
@@ -221,7 +253,13 @@ private fun ChatWorkspace(
     val runtimeTarget by BotRuntime.activeTarget.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
 
-    var journal by remember { mutableStateOf<List<JournalEntry>>(emptyList()) }
+    var messages by remember { mutableStateOf<List<TelegramMessage>>(emptyList()) }
+    var resolvedChatId by remember { mutableStateOf<Long?>(null) }
+    var historyLoading by remember { mutableStateOf(false) }
+    var historyError by remember { mutableStateOf<String?>(null) }
+    var historyNotice by remember { mutableStateOf<String?>(null) }
+    var historyRequestedFor by remember { mutableStateOf<String?>(null) }
+    var wasBusy by remember { mutableStateOf(false) }
     var text by rememberSaveable { mutableStateOf("") }
     var textMode by rememberSaveable { mutableStateOf("caption") }
     var attachments by remember { mutableStateOf<List<PendingAttachment>>(emptyList()) }
@@ -229,24 +267,36 @@ private fun ChatWorkspace(
     var staging by remember { mutableStateOf(false) }
     var inputError by remember { mutableStateOf<String?>(null) }
     var pickerLevel by remember { mutableStateOf<TargetLevel?>(null) }
-    var showClearDialog by remember { mutableStateOf(false) }
     var lastTargetKey by remember { mutableStateOf<String?>(null) }
     var lastSessionKey by remember { mutableStateOf<String?>(null) }
 
-    val targetKey = target?.let { "${it.sessionKey}|${it.chat.id}|${it.thread.id}" }
+    val targetKey = target?.uiKey
+
+    fun requestHistory(force: Boolean = false) {
+        val current = target ?: return
+        if (!serviceActive || serviceState != BotRuntime.ServiceState.RUNNING) {
+            historyLoading = false
+            historyError = null
+            return
+        }
+        if (!force && (historyLoading || historyRequestedFor == current.uiKey)) return
+        historyRequestedFor = current.uiKey
+        historyLoading = true
+        historyError = null
+        val selection = current.selection()
+        val intent = Intent(context, BotService::class.java)
+            .setAction(BotService.ACTION_LOAD_HISTORY)
+            .putExtra(BotService.EXTRA_CREDENTIAL_ID, selection.credentialId)
+            .putExtra(BotService.EXTRA_BOT_ID, selection.botId)
+            .putExtra(BotService.EXTRA_CHAT_ID, selection.chatId)
+            .putExtra(BotService.EXTRA_THREAD_ID, selection.threadId)
+        ContextCompat.startForegroundService(context, intent)
+    }
 
     LaunchedEffect(runtimeTarget) {
         val runtime = runtimeTarget ?: return@LaunchedEffect
         if (runtime.selection() != appConfig.active) {
             onConfigChanged(store.loadApp())
-        }
-    }
-
-    LaunchedEffect(targetKey, busy) {
-        if (target == null) {
-            journal = emptyList()
-        } else {
-            journal = ChatJournal.load(context, target)
         }
     }
 
@@ -261,7 +311,64 @@ private fun ChatWorkspace(
             inputError = null
         }
         lastTargetKey = targetKey
-        if (target == null) journal = emptyList()
+        messages = emptyList()
+        resolvedChatId = null
+        historyLoading = false
+        historyError = null
+        historyNotice = null
+        historyRequestedFor = null
+    }
+
+    LaunchedEffect(targetKey, serviceActive, serviceState) {
+        if (target == null) {
+            historyLoading = false
+            historyError = null
+            historyNotice = null
+            return@LaunchedEffect
+        }
+        if (serviceActive && serviceState == BotRuntime.ServiceState.RUNNING) {
+            requestHistory()
+        } else if (!serviceActive) {
+            historyLoading = false
+            historyError = null
+        } else if (serviceState == BotRuntime.ServiceState.ERROR) {
+            historyLoading = false
+            historyError = statusText.ifBlank {
+                context.getString(R.string.chat_start_to_load)
+            }
+        }
+    }
+
+    LaunchedEffect(targetKey) {
+        BotRuntime.historySnapshots.collect { snapshot ->
+            if (snapshot.targetKey != targetKey) return@collect
+            historyLoading = false
+            if (snapshot.error != null) {
+                historyError = snapshot.error
+            } else {
+                messages = snapshot.messages
+                resolvedChatId = snapshot.chatId
+                historyError = null
+                historyNotice = snapshot.notice
+            }
+        }
+    }
+
+    LaunchedEffect(targetKey, resolvedChatId) {
+        BotRuntime.liveMessages.collect { event ->
+            val current = target ?: return@collect
+            if (event.sessionKey != current.sessionKey) return@collect
+            if (resolvedChatId != null && event.message.chatId != resolvedChatId) return@collect
+            if (!messageMatchesThread(event.message, current.thread.threadId)) return@collect
+            messages = (messages + event.message)
+                .distinctBy { it.id }
+                .sortedBy { it.id }
+        }
+    }
+
+    LaunchedEffect(busy) {
+        if (wasBusy && !busy) requestHistory(force = true)
+        wasBusy = busy
     }
 
     LaunchedEffect(target?.sessionKey) {
@@ -288,9 +395,9 @@ private fun ChatWorkspace(
         }
     }
 
-    LaunchedEffect(journal.size) {
-        if (journal.isNotEmpty()) {
-            listState.animateScrollToItem(journal.lastIndex)
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
         }
     }
 
@@ -308,6 +415,11 @@ private fun ChatWorkspace(
     fun stopService() {
         val intent = Intent(context, BotService::class.java).setAction(BotService.ACTION_STOP)
         ContextCompat.startForegroundService(context, intent)
+    }
+
+    fun persistConfig(next: AppConfigV2) {
+        store.saveApp(next)
+        onConfigChanged(next)
     }
 
     fun clearAttachments(deleteFiles: Boolean) {
@@ -374,7 +486,7 @@ private fun ChatWorkspace(
             val next = appConfig.updateBot(current.credential.id, current.bot.id) {
                 it.copy(workDirUri = uri.toString())
             }
-            onConfigChanged(next)
+            persistConfig(next)
         }
     }
 
@@ -481,17 +593,30 @@ private fun ChatWorkspace(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.weight(1f))
-            if (journal.isNotEmpty()) {
-                TextButton(onClick = { showClearDialog = true }) {
-                    Icon(
-                        Icons.Rounded.DeleteSweep,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.chat_clear_journal))
-                }
+            TextButton(
+                onClick = { requestHistory(force = true) },
+                enabled = target != null &&
+                    serviceActive &&
+                    serviceState == BotRuntime.ServiceState.RUNNING &&
+                    !historyLoading
+            ) {
+                Icon(
+                    Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(stringResource(R.string.chat_refresh))
             }
+        }
+
+        if (messages.isNotEmpty() && historyNotice != null) {
+            Text(
+                text = historyNotice.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)
+            )
         }
 
         LazyColumn(
@@ -500,16 +625,25 @@ private fun ChatWorkspace(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (journal.isEmpty()) {
+            if (messages.isEmpty()) {
                 item {
-                    EmptyTimeline(
+                    TimelineEmptyState(
                         hasTarget = target != null,
+                        serviceActive = serviceActive,
+                        loading = historyLoading,
+                        error = historyError,
+                        notice = historyNotice,
+                        onStart = ::startService,
+                        onRetry = { requestHistory(force = true) },
                         onOpenTargets = onOpenTargets
                     )
                 }
             } else {
-                items(journal, key = { it.requestId }) { entry ->
-                    JournalBubble(entry)
+                itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
+                    MessageRow(
+                        message = message,
+                        previous = messages.getOrNull(index - 1)
+                    )
                 }
             }
         }
@@ -566,7 +700,7 @@ private fun ChatWorkspace(
                     val next = appConfig.updateBot(current.credential.id, current.bot.id) {
                         it.copy(workDirUri = "")
                     }
-                    onConfigChanged(next)
+                    persistConfig(next)
                 }
             },
             onSend = ::validateAndSend,
@@ -596,28 +730,6 @@ private fun ChatWorkspace(
             onManageTargets = {
                 pickerLevel = null
                 onOpenTargets()
-            }
-        )
-    }
-
-    if (showClearDialog) {
-        AlertDialog(
-            onDismissRequest = { showClearDialog = false },
-            title = { Text(stringResource(R.string.chat_clear_confirm_title)) },
-            text = { Text(stringResource(R.string.chat_clear_confirm_body)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    target?.let { ChatJournal.clear(context, it) }
-                    journal = emptyList()
-                    showClearDialog = false
-                }) {
-                    Text(stringResource(R.string.chat_clear_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearDialog = false }) {
-                    Text(stringResource(R.string.action_cancel))
-                }
             }
         )
     }
@@ -844,7 +956,16 @@ private fun RouteDivider() {
 }
 
 @Composable
-private fun EmptyTimeline(hasTarget: Boolean, onOpenTargets: () -> Unit) {
+private fun TimelineEmptyState(
+    hasTarget: Boolean,
+    serviceActive: Boolean,
+    loading: Boolean,
+    error: String?,
+    notice: String?,
+    onStart: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenTargets: () -> Unit
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -866,88 +987,93 @@ private fun EmptyTimeline(hasTarget: Boolean, onOpenTargets: () -> Unit) {
             }
         }
         Spacer(Modifier.height(18.dp))
-        Text(
-            text = stringResource(if (hasTarget) R.string.chat_empty_title else R.string.chat_empty_no_target),
-            style = MaterialTheme.typography.titleMedium
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = if (hasTarget) {
-                stringResource(R.string.chat_empty_body)
-            } else {
-                stringResource(R.string.chat_target_required)
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center
-        )
-        if (!hasTarget) {
+        if (notice != null && !loading && error == null) {
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
             Spacer(Modifier.height(12.dp))
-            TextButton(onClick = onOpenTargets) {
-                Text(stringResource(R.string.targets_add_credential))
-            }
         }
-    }
-}
+        when {
+            !hasTarget -> {
+                Text(
+                    text = stringResource(R.string.chat_empty_no_target),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.chat_target_required),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                Spacer(Modifier.height(12.dp))
+                TextButton(onClick = onOpenTargets) {
+                    Text(stringResource(R.string.targets_add_credential))
+                }
+            }
 
-@Composable
-private fun JournalBubble(entry: JournalEntry) {
-    val failed = entry.status == "failed"
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End
-    ) {
-        Column(
-            modifier = Modifier.widthIn(max = 340.dp),
-            horizontalAlignment = Alignment.End
-        ) {
-            Surface(
-                color = if (failed) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
-                shape = RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp)
-            ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    if (entry.text.isNotBlank()) {
-                        Text(
-                            text = entry.text,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = if (failed) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                    if (entry.attachments.isNotEmpty()) {
-                        if (entry.text.isNotBlank()) Spacer(Modifier.height(8.dp))
-                        entry.attachments.take(4).forEach { attachment ->
-                            JournalAttachmentRow(attachment, failed)
-                        }
-                        if (entry.attachments.size > 4) {
-                            Text(
-                                text = "+${entry.attachments.size - 4}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (failed) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
-                    if (failed && !entry.error.isNullOrBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = entry.error,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
+            loading -> {
+                CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = stringResource(R.string.chat_history_loading),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            error != null -> {
+                Text(
+                    text = stringResource(R.string.chat_empty_title),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.chat_history_error, error),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                if (serviceActive) {
+                    Spacer(Modifier.height(12.dp))
+                    TextButton(onClick = onRetry) {
+                        Text(stringResource(R.string.chat_history_retry))
                     }
                 }
             }
-            Spacer(Modifier.height(3.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+
+            !serviceActive -> {
                 Text(
-                    text = entry.timeLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = stringResource(R.string.chat_empty_title),
+                    style = MaterialTheme.typography.titleMedium
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(
-                    text = stringResource(if (failed) R.string.chat_journal_failed else R.string.chat_journal_sent),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    text = stringResource(R.string.chat_start_to_load),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                Spacer(Modifier.height(12.dp))
+                TextButton(onClick = onStart) {
+                    Text(stringResource(R.string.action_start))
+                }
+            }
+
+            else -> {
+                Text(
+                    text = stringResource(R.string.chat_empty_title),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.chat_empty_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
             }
         }
@@ -955,37 +1081,202 @@ private fun JournalBubble(entry: JournalEntry) {
 }
 
 @Composable
-private fun JournalAttachmentRow(attachment: JournalAttachment, failed: Boolean) {
+private fun MessageRow(message: TelegramMessage, previous: TelegramMessage?) {
+    val showDay = previous == null || previous.dayKey != message.dayKey
+    Column(Modifier.fillMaxWidth()) {
+        if (showDay) {
+            DayDivider(message.date)
+            Spacer(Modifier.height(2.dp))
+        }
+        if (message.isService) {
+            ServiceMessage(message)
+        } else {
+            val showSender = !message.isOutgoing &&
+                (previous == null || previous.isOutgoing || previous.senderName != message.senderName)
+            MessageBubble(message, showSender)
+        }
+    }
+}
+
+@Composable
+private fun DayDivider(dateSeconds: Int) {
     Row(
-        modifier = Modifier.padding(vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = if (attachment.intent == "document") Icons.AutoMirrored.Rounded.InsertDriveFile else Icons.Rounded.PhotoLibrary,
-            contentDescription = null,
-            modifier = Modifier.size(16.dp),
-            tint = if (failed) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer
-        )
-        Spacer(Modifier.width(6.dp))
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+        ) {
+            Text(
+                text = DateFormat.getDateInstance(DateFormat.MEDIUM)
+                    .format(Date(dateSeconds.toLong() * 1000L)),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ServiceMessage(message: TelegramMessage) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
         Text(
-            text = attachment.name,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (failed) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(
-            text = formatBytes(attachment.size),
+            text = message.text.ifBlank { stringResource(R.string.chat_media_service) },
             style = MaterialTheme.typography.labelSmall,
-            color = if (failed) {
-                MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.7f)
-            } else {
-                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
-            }
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 18.dp)
         )
     }
 }
+
+@Composable
+private fun MessageBubble(message: TelegramMessage, showSender: Boolean) {
+    val outgoing = message.isOutgoing
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 340.dp),
+            horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start
+        ) {
+            if (showSender) {
+                Text(
+                    text = message.senderName.ifBlank {
+                        stringResource(R.string.chat_sender_unknown)
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 6.dp, bottom = 3.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Surface(
+                color = if (outgoing) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant
+                },
+                shape = RoundedCornerShape(
+                    topStart = 18.dp,
+                    topEnd = 18.dp,
+                    bottomEnd = if (outgoing) 5.dp else 18.dp,
+                    bottomStart = if (outgoing) 18.dp else 5.dp
+                ),
+                tonalElevation = if (outgoing) 0.dp else 1.dp
+            ) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    if (message.contentType != "text") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = contentTypeIcon(message.contentType),
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = contentTypeLabel(message.contentType),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (message.text.isNotBlank()) Spacer(Modifier.height(6.dp))
+                    }
+                    if (message.text.isNotBlank()) {
+                        Text(
+                            text = message.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (outgoing) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    if (!message.mediaName.isNullOrBlank()) {
+                        if (message.text.isNotBlank()) Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = message.mediaName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (outgoing) {
+                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = message.timeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (outgoing) {
+                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                            }
+                        )
+                        if (message.isEdited) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.chat_message_edited),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (outgoing) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.65f)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun contentTypeIcon(type: String) = when (type) {
+    "photo", "animation" -> Icons.Rounded.PhotoLibrary
+    "video", "video_note", "audio", "voice" -> Icons.Rounded.PlayArrow
+    "document" -> Icons.AutoMirrored.Rounded.InsertDriveFile
+    "sticker" -> Icons.Rounded.SmartToy
+    else -> Icons.Outlined.ChatBubbleOutline
+}
+
+@Composable
+private fun contentTypeLabel(type: String): String = stringResource(
+    when (type) {
+        "photo" -> R.string.chat_media_photo
+        "video" -> R.string.chat_media_video
+        "document" -> R.string.chat_media_document
+        "audio" -> R.string.chat_media_audio
+        "voice" -> R.string.chat_media_voice
+        "animation" -> R.string.chat_media_animation
+        "sticker" -> R.string.chat_media_sticker
+        "video_note" -> R.string.chat_media_video_note
+        "contact" -> R.string.chat_media_contact
+        "location" -> R.string.chat_media_location
+        "poll" -> R.string.chat_media_poll
+        "service" -> R.string.chat_media_service
+        "call" -> R.string.chat_media_call
+        "story" -> R.string.chat_media_story
+        else -> R.string.chat_media_other
+    }
+)
 
 @Composable
 private fun Composer(
@@ -1351,4 +1642,63 @@ private fun LogsScreen(onBack: () -> Unit) {
             }
         }
     }
+}
+
+@Composable
+private fun BackSwipeBox(
+    enabled: Boolean,
+    onBack: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val density = LocalDensity.current
+    val edgeWidth = with(density) { 28.dp.toPx() }
+    val threshold = with(density) { 72.dp.toPx() }
+    var startX by remember { mutableStateOf(0f) }
+    var tracking by remember { mutableStateOf(false) }
+    var totalDrag by remember { mutableStateOf(0f) }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        startX = offset.x
+                        tracking = offset.x <= edgeWidth ||
+                            offset.x >= size.width.toFloat() - edgeWidth
+                        totalDrag = 0f
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        if (tracking) {
+                            totalDrag += dragAmount
+                            change.consume()
+                        }
+                    },
+                    onDragEnd = {
+                        if (tracking) {
+                            val fromLeft = startX <= edgeWidth
+                            if ((fromLeft && totalDrag > threshold) ||
+                                (!fromLeft && totalDrag < -threshold)
+                            ) {
+                                onBack()
+                            }
+                        }
+                        tracking = false
+                        totalDrag = 0f
+                    },
+                    onDragCancel = {
+                        tracking = false
+                        totalDrag = 0f
+                    }
+                )
+            }
+    ) {
+        content()
+    }
+}
+
+private fun messageMatchesThread(message: TelegramMessage, threadId: Long?): Boolean {
+    if (threadId == null) return message.threadId == null || message.threadId == 1L
+    return message.threadId == threadId
 }

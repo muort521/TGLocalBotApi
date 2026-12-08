@@ -1,6 +1,10 @@
 package com.muort.localbotapi.core
 
 import com.muort.localbotapi.config.ResolvedTarget
+import com.muort.localbotapi.data.ChatHistorySnapshot
+import com.muort.localbotapi.data.LiveChatMessage
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
@@ -20,6 +24,18 @@ object BotRuntime {
     val statusText = MutableStateFlow("")
     val logs = MutableStateFlow<List<String>>(emptyList())
     val activeTarget = MutableStateFlow<ResolvedTarget?>(null)
+
+    /** Live Telegram messages emitted by the active TDLib session. */
+    val liveMessages = MutableSharedFlow<LiveChatMessage>(
+        extraBufferCapacity = 128,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    /** History pages requested by the UI through [BotService]. */
+    val historySnapshots = MutableSharedFlow<ChatHistorySnapshot>(
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
 
     fun log(message: String) {
         val stamp = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())

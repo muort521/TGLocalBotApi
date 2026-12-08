@@ -154,7 +154,7 @@
 
     <!-- Chat workspace -->
     <string name="chat_title">聊天</string>
-    <string name="chat_subtitle">本机发送记录</string>
+    <string name="chat_subtitle">聊天记录</string>
     <string name="chat_status_running">运行中 · %1$s:%2$d</string>
     <string name="chat_status_active">已连接 · %1$s</string>
     <string name="chat_status_idle">已停止</string>
@@ -165,9 +165,32 @@
     <string name="chat_route_hint">凭据 › Bot › Chat › Thread</string>
     <string name="chat_route_empty">选择目标</string>
     <string name="chat_target_required">请先在设置中添加目标，再开始聊天。</string>
-    <string name="chat_empty_title">这里还没有发送记录</string>
-    <string name="chat_empty_body">输入文字，或从下方选择目录、文件、媒体。发送后，本机记录会显示在这里。</string>
-    <string name="chat_empty_no_target">选择目标后查看它的本机发送记录。</string>
+    <string name="chat_empty_title">暂无消息</string>
+    <string name="chat_empty_body">启动服务后加载 Telegram 真实聊天记录，会话中的消息会显示在这里。</string>
+    <string name="chat_empty_no_target">选择目标后查看它的 Telegram 聊天记录。</string>
+    <string name="chat_start_to_load">启动服务后加载 Telegram 聊天记录。</string>
+    <string name="chat_history_loading">正在加载 Telegram 聊天记录…</string>
+    <string name="chat_history_error">加载聊天记录失败：%1$s</string>
+    <string name="chat_history_retry">重试</string>
+    <string name="chat_history_notice_bot">Telegram Bot 账号无法读取更早的聊天历史，当前显示本地实时缓存和最近可获取的更新。</string>
+    <string name="chat_refresh">刷新</string>
+    <string name="chat_sender_unknown">未知发送者</string>
+    <string name="chat_message_edited">已编辑</string>
+    <string name="chat_media_photo">图片</string>
+    <string name="chat_media_video">视频</string>
+    <string name="chat_media_document">文件</string>
+    <string name="chat_media_audio">音频</string>
+    <string name="chat_media_voice">语音</string>
+    <string name="chat_media_animation">动图</string>
+    <string name="chat_media_sticker">贴纸</string>
+    <string name="chat_media_video_note">视频消息</string>
+    <string name="chat_media_contact">联系人</string>
+    <string name="chat_media_location">位置</string>
+    <string name="chat_media_poll">投票</string>
+    <string name="chat_media_service">服务消息</string>
+    <string name="chat_media_call">通话</string>
+    <string name="chat_media_story">故事</string>
+    <string name="chat_media_other">消息</string>
     <string name="chat_clear_journal">清空记录</string>
     <string name="chat_clear_confirm_title">清空本机发送记录？</string>
     <string name="chat_clear_confirm_body">只删除当前目标的本机时间线，不会撤回已经发到 Telegram 的消息。</string>

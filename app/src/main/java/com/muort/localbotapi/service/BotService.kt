@@ -14,7 +14,10 @@ import com.muort.localbotapi.config.ConfigStore
 import com.muort.localbotapi.config.ResolvedTarget
 import com.muort.localbotapi.core.BotRuntime
 import com.muort.localbotapi.core.NotificationHelper
+import com.muort.localbotapi.data.ChatHistorySnapshot
 import com.muort.localbotapi.data.ChatJournal
+import com.muort.localbotapi.data.MessageStore
+import com.muort.localbotapi.net.BotApiHistory
 import com.muort.localbotapi.net.TdClient
 import com.muort.localbotapi.server.LocalBotServer
 import com.muort.localbotapi.work.ManualSender
@@ -40,6 +43,7 @@ class BotService : Service() {
         const val ACTION_SEND = "com.muort.localbotapi.action.SEND"
         const val ACTION_RESTART = "com.muort.localbotapi.action.RESTART"
         const val ACTION_SELECT_TARGET = "com.muort.localbotapi.action.SELECT_TARGET"
+        const val ACTION_LOAD_HISTORY = "com.muort.localbotapi.action.LOAD_HISTORY"
 
         const val EXTRA_CREDENTIAL_ID = "credential_id"
         const val EXTRA_BOT_ID = "bot_id"
@@ -65,10 +69,17 @@ class BotService : Service() {
     private var lastProgressPercent: Int = -1
 
     private lateinit var store: ConfigStore
+    private lateinit var messageStore: MessageStore
 
     override fun onCreate() {
         super.onCreate()
         store = ConfigStore(this)
+        messageStore = MessageStore(this)
+        scope.launch {
+            BotRuntime.liveMessages.collect { live ->
+                messageStore.append(live.sessionKey, live.message)
+            }
+        }
         BotRuntime.serviceActive.value = true
         BotRuntime.serviceState.value = BotRuntime.ServiceState.CONNECTING
         ensureForeground(
@@ -86,6 +97,15 @@ class BotService : Service() {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
+                return START_NOT_STICKY
+            }
+
+            ACTION_LOAD_HISTORY -> {
+                ensureForeground(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_idle)
+                )
+                scope.launch { loadHistoryInternal(intent) }
                 return START_NOT_STICKY
             }
 
@@ -421,6 +441,107 @@ class BotService : Service() {
         BotRuntime.serviceState.value = BotRuntime.ServiceState.STOPPED
         BotRuntime.setStatus(getString(R.string.status_stopped))
         BotRuntime.log("Service stopped")
+    }
+
+    private suspend fun loadHistoryInternal(intent: Intent?) {
+        val selection = ActiveSelection(
+            credentialId = intent?.getStringExtra(EXTRA_CREDENTIAL_ID)?.takeIf { it.isNotBlank() },
+            botId = intent?.getStringExtra(EXTRA_BOT_ID)?.takeIf { it.isNotBlank() },
+            chatId = intent?.getStringExtra(EXTRA_CHAT_ID)?.takeIf { it.isNotBlank() },
+            threadId = intent?.getStringExtra(EXTRA_THREAD_ID)?.takeIf { it.isNotBlank() }
+        )
+        val app = store.loadApp()
+        val target = app.resolveTarget()
+        if (target == null) {
+            BotRuntime.log("History request ignored: no active target")
+            return
+        }
+        val key = target.uiKey
+        if (!target.selectionMatches(selection)) {
+            BotRuntime.historySnapshots.tryEmit(
+                ChatHistorySnapshot(
+                    targetKey = key,
+                    chatId = 0L,
+                    messages = emptyList(),
+                    error = "Target changed before history could be loaded"
+                )
+            )
+            return
+        }
+
+        try {
+            val config = app.toRuntimeConfig(target)
+            if (!config.hasCredentials) throw IllegalStateException(getString(R.string.error_credentials_required))
+            if (config.chatId.isBlank()) throw IllegalStateException(getString(R.string.error_chat_missing))
+
+            val client = serviceMutex.withLock {
+                ensureTdClientInternal(config, target.sessionKey)
+            } ?: throw IllegalStateException(
+                tdClient?.lastError() ?: getString(R.string.error_tdlib_start)
+            )
+            BotRuntime.activeTarget.value = target
+            val loaded = client.loadHistory(
+                chatRaw = target.chat.chatId,
+                threadId = target.thread.threadId,
+                limit = 60
+            )
+            val stored = messageStore.load(
+                target.sessionKey,
+                loaded.chatId,
+                target.thread.threadId
+            )
+            val recent = runCatching {
+                BotApiHistory.fetchRecent(
+                    token = config.botToken,
+                    chatId = loaded.chatId,
+                    threadId = target.thread.threadId
+                )
+            }.getOrElse { error ->
+                BotRuntime.log("Bot API history unavailable: ${error.message}")
+                emptyList()
+            }
+            val merged = (stored + recent + loaded.messages)
+                .distinctBy { it.id }
+                .sortedBy { it.id }
+            // Persist imported updates too, otherwise the visible history
+            // disappears once getUpdates no longer returns the same window.
+            val knownIds = stored.map { it.id }.toMutableSet()
+            (loaded.messages + recent)
+                .distinctBy { it.id }
+                .forEach { message ->
+                    if (knownIds.add(message.id)) {
+                        messageStore.append(target.sessionKey, message)
+                    }
+                }
+            val notice = if (loaded.restricted) {
+                getString(R.string.chat_history_notice_bot)
+            } else {
+                null
+            }
+            BotRuntime.historySnapshots.tryEmit(
+                ChatHistorySnapshot(
+                    targetKey = key,
+                    chatId = loaded.chatId,
+                    messages = merged,
+                    notice = notice
+                )
+            )
+            BotRuntime.log(
+                "History ready: ${merged.size} messages " +
+                    "(TDLib ${loaded.messages.size}, cache ${stored.size}, Bot API ${recent.size})"
+            )
+        } catch (e: Exception) {
+            val message = e.message ?: "History load failed"
+            BotRuntime.log("History load failed: $message")
+            BotRuntime.historySnapshots.tryEmit(
+                ChatHistorySnapshot(
+                    targetKey = key,
+                    chatId = 0L,
+                    messages = emptyList(),
+                    error = message
+                )
+            )
+        }
     }
 
     private suspend fun performSend(client: TdClient) {

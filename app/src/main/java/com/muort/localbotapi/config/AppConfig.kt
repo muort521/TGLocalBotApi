@@ -293,6 +293,9 @@ data class ResolvedTarget(
 ) {
     val sessionKey: String get() = "${credential.id}:${bot.id}"
 
+    /** Stable key used to correlate UI history requests with their target. */
+    val uiKey: String get() = "$sessionKey|${chat.id}|${thread.id}"
+
     fun selection(): ActiveSelection = ActiveSelection(
         credentialId = credential.id,
         botId = bot.id,

@@ -154,7 +154,7 @@
 
     <!-- Chat workspace -->
     <string name="chat_title">Chat</string>
-    <string name="chat_subtitle">Local send log</string>
+    <string name="chat_subtitle">Chat history</string>
     <string name="chat_status_running">Running · %1$s:%2$d</string>
     <string name="chat_status_active">Active · %1$s</string>
     <string name="chat_status_idle">Stopped</string>
@@ -165,9 +165,32 @@
     <string name="chat_route_hint">Credential › Bot › Chat › Thread</string>
     <string name="chat_route_empty">Choose a target</string>
     <string name="chat_target_required">Add a target in Settings to start chatting.</string>
-    <string name="chat_empty_title">Nothing sent here yet</string>
-    <string name="chat_empty_body">Type a message, or pick a directory, file, or media below. Your local send history will appear here.</string>
-    <string name="chat_empty_no_target">Select a target to see its local send history.</string>
+    <string name="chat_empty_title">No messages yet</string>
+    <string name="chat_empty_body">Start the service to load real Telegram history. Messages from this chat will appear here.</string>
+    <string name="chat_empty_no_target">Select a target to view its Telegram history.</string>
+    <string name="chat_start_to_load">Start the service to load Telegram history.</string>
+    <string name="chat_history_loading">Loading Telegram history…</string>
+    <string name="chat_history_error">Couldn\'t load chat history: %1$s</string>
+    <string name="chat_history_retry">Retry</string>
+    <string name="chat_history_notice_bot">Telegram bot accounts can\'t read older chat history. Showing cached live messages and recent updates.</string>
+    <string name="chat_refresh">Refresh</string>
+    <string name="chat_sender_unknown">Unknown sender</string>
+    <string name="chat_message_edited">edited</string>
+    <string name="chat_media_photo">Photo</string>
+    <string name="chat_media_video">Video</string>
+    <string name="chat_media_document">File</string>
+    <string name="chat_media_audio">Audio</string>
+    <string name="chat_media_voice">Voice</string>
+    <string name="chat_media_animation">GIF</string>
+    <string name="chat_media_sticker">Sticker</string>
+    <string name="chat_media_video_note">Video note</string>
+    <string name="chat_media_contact">Contact</string>
+    <string name="chat_media_location">Location</string>
+    <string name="chat_media_poll">Poll</string>
+    <string name="chat_media_service">Service message</string>
+    <string name="chat_media_call">Call</string>
+    <string name="chat_media_story">Story</string>
+    <string name="chat_media_other">Message</string>
     <string name="chat_clear_journal">Clear history</string>
     <string name="chat_clear_confirm_title">Clear local send history?</string>
     <string name="chat_clear_confirm_body">This removes the local timeline for this target. Telegram messages already sent are not affected.</string>
