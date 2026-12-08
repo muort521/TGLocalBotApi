@@ -3,7 +3,6 @@ package com.muort.localbotapi.work
 import android.content.Context
 import com.muort.localbotapi.R
 import com.muort.localbotapi.config.BotConfig
-import com.muort.localbotapi.config.SendMode
 import com.muort.localbotapi.core.BotRuntime
 import com.muort.localbotapi.net.TdClient
 import com.muort.localbotapi.net.TdException
@@ -43,19 +42,8 @@ class WorkDirSender(
         val captionText = workDir.readCaption()
         BotRuntime.log(
             "Send target chat=${target.chatId} thread=${target.threadId ?: 0} " +
-                "mode=${config.sendMode} files=${entries.size} caption=${captionText != null}"
+                "files=${entries.size} caption=${captionText != null} (caption follows attachments)"
         )
-
-        if (config.sendMode == SendMode.TEXT) {
-            if (captionText.isNullOrBlank()) {
-                throw SendException(context.getString(R.string.error_message_empty))
-            }
-            onProgress(context.getString(R.string.status_sending_text))
-            sender.sendText(captionText, target)
-            BotRuntime.log("Caption sent as a text message (${captionText.length} chars)")
-            workDir.archive(emptyList(), moveCaption = true)
-            return@withContext SendSummary(files = 0, albums = 0, textMessage = true)
-        }
 
         if (entries.isEmpty() && captionText == null) {
             throw SendException(context.getString(R.string.error_workdir_empty))

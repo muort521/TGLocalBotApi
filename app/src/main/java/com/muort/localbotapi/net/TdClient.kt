@@ -51,7 +51,7 @@ class TdClient(
     private val closed = CompletableDeferred<Unit>()
     private val destroyed = AtomicBoolean(false)
     private val chatCache = ConcurrentHashMap<String, ChatTarget>()
-    private val senderNames = ConcurrentHashMap<String, String>()
+    private val senderInfo = ConcurrentHashMap<String, SenderInfo>()
     private val liveQueue = Channel<JSONObject>(Channel.UNLIMITED)
     private val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val receiveThread: Thread
@@ -539,26 +539,26 @@ class TdClient(
     }
 
     private suspend fun toTelegramMessage(message: JSONObject): TelegramMessage {
-        val sender = resolveSenderName(message)
-        return TelegramMessage.fromJson(message, sender)
+        val sender = resolveSender(message)
+        return TelegramMessage.fromJson(message, sender.name, sender.username)
     }
 
-    private suspend fun resolveSenderName(message: JSONObject): String {
+    private suspend fun resolveSender(message: JSONObject): SenderInfo {
         val signature = message.optString("author_signature").trim()
-        if (signature.isNotEmpty()) return signature
+        if (signature.isNotEmpty()) return SenderInfo(signature, null)
 
-        val sender = message.optJSONObject("sender_id") ?: return ""
+        val sender = message.optJSONObject("sender_id") ?: return SenderInfo("", null)
         val type = sender.optString("@type")
         val id = when (type) {
             "messageSenderUser" -> sender.optLong("user_id", 0L)
             "messageSenderChat" -> sender.optLong("chat_id", 0L)
             else -> 0L
         }
-        if (id == 0L) return ""
+        if (id == 0L) return SenderInfo("", null)
         val cacheKey = "$type:$id"
-        senderNames[cacheKey]?.let { return it }
+        senderInfo[cacheKey]?.let { return it }
 
-        val name = when (type) {
+        val info = when (type) {
             "messageSenderUser" -> {
                 val user = try {
                     request(
@@ -572,13 +572,16 @@ class TdClient(
                 }
                 val first = user?.optString("first_name").orEmpty().trim()
                 val last = user?.optString("last_name").orEmpty().trim()
-                listOf(first, last).filter { it.isNotEmpty() }.joinToString(" ")
-                    .ifBlank {
-                        user?.optJSONObject("usernames")
-                            ?.optJSONArray("active_usernames")
-                            ?.optString(0)
-                            .orEmpty()
-                    }
+                val username = user?.optJSONObject("usernames")
+                    ?.optJSONArray("active_usernames")
+                    ?.optString(0)
+                    .orEmpty()
+                    .trim()
+                    .trimStart('@')
+                    .ifBlank { null }
+                val name = listOf(first, last).filter { it.isNotEmpty() }.joinToString(" ")
+                    .ifBlank { username.orEmpty() }
+                SenderInfo(name, username)
             }
 
             "messageSenderChat" -> {
@@ -592,16 +595,20 @@ class TdClient(
                 } catch (_: TdException) {
                     null
                 }
-                chat?.optString("title").orEmpty().trim()
-                    .ifBlank { chat?.optString("username").orEmpty().trim() }
+                val username = chat?.optString("username").orEmpty().trim()
+                    .trimStart('@').ifBlank { null }
+                val name = chat?.optString("title").orEmpty().trim()
+                    .ifBlank { username.orEmpty() }
+                SenderInfo(name, username)
             }
 
-            "messageSenderHidden" -> ""
-            else -> ""
+            else -> SenderInfo("", null)
         }
-        if (name.isNotBlank()) senderNames[cacheKey] = name
-        return name
+        if (info.name.isNotBlank() || info.username != null) senderInfo[cacheKey] = info
+        return info
     }
+
+    private data class SenderInfo(val name: String, val username: String?)
 
     private suspend fun resolveTarget(raw: String): ChatTarget {
         val trimmed = raw.trim()

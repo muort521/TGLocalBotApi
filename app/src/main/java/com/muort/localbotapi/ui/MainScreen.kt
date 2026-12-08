@@ -1,9 +1,14 @@
 package com.muort.localbotapi.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,6 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Folder
@@ -52,10 +58,8 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,7 +69,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -77,11 +80,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -119,15 +122,17 @@ private const val MAX_ATTACHMENTS = 20
 private const val MAX_FILE_BYTES = 2L * 1024L * 1024L * 1024L
 
 @Composable
-fun MainScreen() {
+fun MainScreen(appearanceStore: AppearanceStore) {
     val context = LocalContext.current
     val store = remember { ConfigStore(context) }
+    val focusManager = LocalFocusManager.current
     var appConfig by remember { mutableStateOf(store.loadApp()) }
     var page by remember { mutableStateOf(MainPage.CHAT) }
     var targetsParent by remember { mutableStateOf(MainPage.CHAT) }
     var logsParent by remember { mutableStateOf(MainPage.CHAT) }
 
     fun navigateBack() {
+        focusManager.clearFocus()
         when (page) {
             MainPage.SETTINGS -> {
                 appConfig = store.loadApp()
@@ -165,55 +170,80 @@ fun MainScreen() {
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
         BackHandler(enabled = page != MainPage.CHAT) { navigateBack() }
         BackSwipeBox(
             enabled = page != MainPage.CHAT,
             onBack = ::navigateBack
         ) {
-            when (page) {
-                MainPage.CHAT -> ChatWorkspace(
+            Box(Modifier.fillMaxSize()) {
+                // Chat stays composed while Settings, Targets or Logs are open.
+                // This keeps the TDLib collectors, message cache and scroll
+                // position alive, so returning never restarts "Loading history".
+                ChatWorkspace(
                     appConfig = appConfig,
                     onConfigChanged = { appConfig = it },
                     onSelectTarget = ::selectTarget,
-                    onOpenSettings = { page = MainPage.SETTINGS },
+                    onOpenSettings = {
+                        focusManager.clearFocus()
+                        page = MainPage.SETTINGS
+                    },
                     onOpenTargets = {
+                        focusManager.clearFocus()
                         targetsParent = MainPage.CHAT
                         page = MainPage.TARGETS
                     },
                     onOpenLogs = {
+                        focusManager.clearFocus()
                         logsParent = MainPage.CHAT
                         page = MainPage.LOGS
                     }
                 )
 
-                MainPage.SETTINGS -> SettingsScreen(
-                    appConfig = appConfig,
-                    onBack = ::navigateBack,
-                    onOpenTargets = {
-                        targetsParent = MainPage.SETTINGS
-                        page = MainPage.TARGETS
-                    },
-                    onOpenLogs = {
-                        logsParent = MainPage.SETTINGS
-                        page = MainPage.LOGS
-                    },
-                    onConfigChanged = { appConfig = it }
-                )
+                if (page != MainPage.CHAT) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                    ) {
+                        when (page) {
+                            MainPage.SETTINGS -> SettingsScreen(
+                                appConfig = appConfig,
+                                appearanceStore = appearanceStore,
+                                onBack = ::navigateBack,
+                                onOpenTargets = {
+                                    targetsParent = MainPage.SETTINGS
+                                    page = MainPage.TARGETS
+                                },
+                                onOpenLogs = {
+                                    logsParent = MainPage.SETTINGS
+                                    page = MainPage.LOGS
+                                },
+                                onConfigChanged = { appConfig = it }
+                            )
 
-                MainPage.TARGETS -> TargetsScreen(
-                    appConfig = appConfig,
-                    onBack = ::navigateBack,
-                    onConfigChanged = { appConfig = it },
-                    onSelectTarget = ::selectTarget
-                )
+                            MainPage.TARGETS -> TargetsScreen(
+                                appConfig = appConfig,
+                                onBack = ::navigateBack,
+                                onConfigChanged = { appConfig = it },
+                                onSelectTarget = ::selectTarget
+                            )
 
-                MainPage.LOGS -> LogsScreen(
-                    onBack = {
-                        appConfig = store.loadApp()
-                        page = logsParent
+                            MainPage.LOGS -> LogsScreen(
+                                onBack = {
+                                    appConfig = store.loadApp()
+                                    page = logsParent
+                                }
+                            )
+
+                            MainPage.CHAT -> Unit
+                        }
                     }
-                )
+                }
             }
         }
 
@@ -257,11 +287,9 @@ private fun ChatWorkspace(
     var resolvedChatId by remember { mutableStateOf<Long?>(null) }
     var historyLoading by remember { mutableStateOf(false) }
     var historyError by remember { mutableStateOf<String?>(null) }
-    var historyNotice by remember { mutableStateOf<String?>(null) }
     var historyRequestedFor by remember { mutableStateOf<String?>(null) }
     var wasBusy by remember { mutableStateOf(false) }
     var text by rememberSaveable { mutableStateOf("") }
-    var textMode by rememberSaveable { mutableStateOf("caption") }
     var attachments by remember { mutableStateOf<List<PendingAttachment>>(emptyList()) }
     var directory by remember { mutableStateOf<DirectorySource?>(null) }
     var staging by remember { mutableStateOf(false) }
@@ -269,6 +297,8 @@ private fun ChatWorkspace(
     var pickerLevel by remember { mutableStateOf<TargetLevel?>(null) }
     var lastTargetKey by remember { mutableStateOf<String?>(null) }
     var lastSessionKey by remember { mutableStateOf<String?>(null) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+    var showAttachmentSheet by remember { mutableStateOf(false) }
 
     val targetKey = target?.uiKey
 
@@ -293,6 +323,36 @@ private fun ChatWorkspace(
         ContextCompat.startForegroundService(context, intent)
     }
 
+    fun selectionIntent(action: String): Intent? {
+        val current = target ?: return null
+        val selection = current.selection()
+        return Intent(context, BotService::class.java)
+            .setAction(action)
+            .putExtra(BotService.EXTRA_CREDENTIAL_ID, selection.credentialId)
+            .putExtra(BotService.EXTRA_BOT_ID, selection.botId)
+            .putExtra(BotService.EXTRA_CHAT_ID, selection.chatId)
+            .putExtra(BotService.EXTRA_THREAD_ID, selection.threadId)
+    }
+
+    fun copyMessage(message: TelegramMessage) {
+        val payload = messageCopyText(context, message)
+        if (payload.isBlank()) return
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText("Local Bot API", payload))
+        Toast.makeText(context, R.string.chat_copied, Toast.LENGTH_SHORT).show()
+    }
+
+    fun clearLocalHistory() {
+        showClearConfirm = false
+        messages = emptyList()
+        historyError = null
+        historyRequestedFor = null
+        if (serviceActive && serviceState == BotRuntime.ServiceState.RUNNING) {
+            selectionIntent(BotService.ACTION_CLEAR_HISTORY)
+                ?.let { ContextCompat.startForegroundService(context, it) }
+        }
+    }
+
     LaunchedEffect(runtimeTarget) {
         val runtime = runtimeTarget ?: return@LaunchedEffect
         if (runtime.selection() != appConfig.active) {
@@ -307,7 +367,6 @@ private fun ChatWorkspace(
             }
             attachments = emptyList()
             text = ""
-            textMode = "caption"
             inputError = null
         }
         lastTargetKey = targetKey
@@ -315,7 +374,6 @@ private fun ChatWorkspace(
         resolvedChatId = null
         historyLoading = false
         historyError = null
-        historyNotice = null
         historyRequestedFor = null
     }
 
@@ -323,7 +381,7 @@ private fun ChatWorkspace(
         if (target == null) {
             historyLoading = false
             historyError = null
-            historyNotice = null
+            historyRequestedFor = null
             return@LaunchedEffect
         }
         if (serviceActive && serviceState == BotRuntime.ServiceState.RUNNING) {
@@ -331,8 +389,10 @@ private fun ChatWorkspace(
         } else if (!serviceActive) {
             historyLoading = false
             historyError = null
+            historyRequestedFor = null
         } else if (serviceState == BotRuntime.ServiceState.ERROR) {
             historyLoading = false
+            historyRequestedFor = null
             historyError = statusText.ifBlank {
                 context.getString(R.string.chat_start_to_load)
             }
@@ -347,9 +407,10 @@ private fun ChatWorkspace(
                 historyError = snapshot.error
             } else {
                 messages = snapshot.messages
+                    .distinctBy { it.dedupeKey }
+                    .sortedWith(compareBy({ it.date }, { it.id }))
                 resolvedChatId = snapshot.chatId
                 historyError = null
-                historyNotice = snapshot.notice
             }
         }
     }
@@ -361,8 +422,8 @@ private fun ChatWorkspace(
             if (resolvedChatId != null && event.message.chatId != resolvedChatId) return@collect
             if (!messageMatchesThread(event.message, current.thread.threadId)) return@collect
             messages = (messages + event.message)
-                .distinctBy { it.id }
-                .sortedBy { it.id }
+                .distinctBy { it.dedupeKey }
+                .sortedWith(compareBy({ it.date }, { it.id }))
         }
     }
 
@@ -490,7 +551,9 @@ private fun ChatWorkspace(
         }
     }
 
-    val mediaLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+    val mediaLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris ->
         stageUris(uris, false)
     }
     val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -540,7 +603,6 @@ private fun ChatWorkspace(
             requestId = UUID.randomUUID().toString(),
             target = current.selection(),
             text = text.trim(),
-            textMode = textMode,
             items = items,
             parseMode = current.chat.parseMode.ifBlank { appConfig.sending.defaultParseMode },
             disableNotification = appConfig.sending.disableNotification,
@@ -594,6 +656,18 @@ private fun ChatWorkspace(
             )
             Spacer(Modifier.weight(1f))
             TextButton(
+                onClick = { showClearConfirm = true },
+                enabled = messages.isNotEmpty()
+            ) {
+                Icon(
+                    Icons.Rounded.DeleteSweep,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(stringResource(R.string.chat_clear_journal))
+            }
+            IconButton(
                 onClick = { requestHistory(force = true) },
                 enabled = target != null &&
                     serviceActive &&
@@ -602,21 +676,9 @@ private fun ChatWorkspace(
             ) {
                 Icon(
                     Icons.Rounded.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
+                    contentDescription = stringResource(R.string.chat_refresh)
                 )
-                Spacer(Modifier.width(4.dp))
-                Text(stringResource(R.string.chat_refresh))
             }
-        }
-
-        if (messages.isNotEmpty() && historyNotice != null) {
-            Text(
-                text = historyNotice.orEmpty(),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)
-            )
         }
 
         LazyColumn(
@@ -632,17 +694,20 @@ private fun ChatWorkspace(
                         serviceActive = serviceActive,
                         loading = historyLoading,
                         error = historyError,
-                        notice = historyNotice,
                         onStart = ::startService,
                         onRetry = { requestHistory(force = true) },
                         onOpenTargets = onOpenTargets
                     )
                 }
             } else {
-                itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
+                itemsIndexed(
+                    items = messages,
+                    key = { _, message -> message.dedupeKey }
+                ) { index, message ->
                     MessageRow(
                         message = message,
-                        previous = messages.getOrNull(index - 1)
+                        previous = messages.getOrNull(index - 1),
+                        onClick = { copyMessage(message) }
                     )
                 }
             }
@@ -680,15 +745,9 @@ private fun ChatWorkspace(
                 text = it
                 inputError = null
             },
-            textMode = textMode,
-            onTextModeChange = { textMode = it },
             directory = directory,
             attachments = attachments,
-            captionAvailable = directory?.caption != null,
-            onUseCaption = { directory?.caption?.let { text = it } },
-            onPickDirectory = { directoryLauncher.launch(null) },
-            onPickFile = { fileLauncher.launch(arrayOf("*/*")) },
-            onPickMedia = { mediaLauncher.launch(arrayOf("image/*", "video/*", "audio/*")) },
+            onAddClick = { showAttachmentSheet = true },
             onRemoveAttachment = { attachment ->
                 AttachmentStager.cleanup(attachment)
                 attachments = attachments - attachment
@@ -714,6 +773,45 @@ private fun ChatWorkspace(
                 ),
             error = inputError,
             busy = busy
+        )
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text(stringResource(R.string.chat_clear_confirm_title)) },
+            text = { Text(stringResource(R.string.chat_clear_confirm_body)) },
+            confirmButton = {
+                TextButton(onClick = ::clearLocalHistory) {
+                    Text(stringResource(R.string.chat_clear_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
+    if (showAttachmentSheet) {
+        AttachmentSheet(
+            enabled = target != null && !staging && !busy,
+            onDismiss = { showAttachmentSheet = false },
+            onPickDirectory = {
+                showAttachmentSheet = false
+                directoryLauncher.launch(null)
+            },
+            onPickFile = {
+                showAttachmentSheet = false
+                fileLauncher.launch(arrayOf("*/*"))
+            },
+            onPickMedia = {
+                showAttachmentSheet = false
+                mediaLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                )
+            }
         )
     }
 
@@ -748,13 +846,23 @@ private fun ChatHeader(
     onOpenSettings: () -> Unit,
     onOpenTargets: () -> Unit
 ) {
-    val host = if (appConfig.server.bindLan) "0.0.0.0" else "127.0.0.1"
-    val port = appConfig.server.port.toIntOrNull() ?: 0
+    val port = appConfig.server.port.toIntOrNull() ?: 8081
+    val lanIp = rememberWifiIpv4()
+    val context = LocalContext.current
+    fun copyEndpoint(url: String) {
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText("Local Bot API", url))
+        Toast.makeText(
+            context,
+            context.getString(R.string.chat_endpoint_copied, url),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
     val status = when {
         !serviceActive -> stringResource(R.string.chat_status_idle)
         serviceState == BotRuntime.ServiceState.CONNECTING -> stringResource(R.string.chat_status_starting)
         serviceState == BotRuntime.ServiceState.ERROR -> stringResource(R.string.chat_status_error, statusText)
-        serverRunning -> stringResource(R.string.chat_status_running, host, port)
+        serverRunning -> stringResource(R.string.chat_status_running)
         else -> stringResource(R.string.chat_status_active, statusText)
     }
 
@@ -819,15 +927,72 @@ private fun ChatHeader(
             }
         }
         if (serverRunning) {
-            Text(
-                text = stringResource(R.string.chat_endpoint, host, port),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 6.dp)
-            )
+            val localUrl = "http://127.0.0.1:$port"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                EndpointInline(
+                    label = stringResource(R.string.chat_endpoint_local),
+                    url = localUrl,
+                    onClick = { copyEndpoint(localUrl) },
+                    modifier = Modifier.weight(0.42f)
+                )
+                lanIp?.let { ip ->
+                    val lanUrl = "http://$ip:$port"
+                    Spacer(Modifier.width(6.dp))
+                    EndpointInline(
+                        label = stringResource(R.string.chat_endpoint_lan),
+                        url = lanUrl,
+                        onClick = { copyEndpoint(lanUrl) },
+                        modifier = Modifier.weight(0.58f)
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
         }
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+}
+
+@Composable
+private fun EndpointInline(
+    label: String,
+    url: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val baseDensity = LocalContext.current.resources.displayMetrics.density
+    val uiScale = (density.density / baseDensity).coerceIn(0.7f, 1.3f)
+    val endpointStyle = MaterialTheme.typography.labelSmall.copy(
+        fontSize = (9f / uiScale).sp,
+        lineHeight = (12f / uiScale).sp
+    )
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "$label：",
+            style = endpointStyle,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false
+        )
+        Text(
+            text = url,
+            modifier = Modifier.weight(1f),
+            style = endpointStyle,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 @Composable
@@ -961,7 +1126,6 @@ private fun TimelineEmptyState(
     serviceActive: Boolean,
     loading: Boolean,
     error: String?,
-    notice: String?,
     onStart: () -> Unit,
     onRetry: () -> Unit,
     onOpenTargets: () -> Unit
@@ -987,15 +1151,6 @@ private fun TimelineEmptyState(
             }
         }
         Spacer(Modifier.height(18.dp))
-        if (notice != null && !loading && error == null) {
-            Text(
-                text = notice,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-            )
-            Spacer(Modifier.height(12.dp))
-        }
         when {
             !hasTarget -> {
                 Text(
@@ -1081,9 +1236,19 @@ private fun TimelineEmptyState(
 }
 
 @Composable
-private fun MessageRow(message: TelegramMessage, previous: TelegramMessage?) {
+private fun MessageRow(
+    message: TelegramMessage,
+    previous: TelegramMessage?,
+    onClick: () -> Unit
+) {
     val showDay = previous == null || previous.dayKey != message.dayKey
-    Column(Modifier.fillMaxWidth()) {
+    val copyLabel = stringResource(R.string.chat_copy_message)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClickLabel = copyLabel, onClick = onClick)
+            .padding(vertical = 2.dp)
+    ) {
         if (showDay) {
             DayDivider(message.date)
             Spacer(Modifier.height(2.dp))
@@ -1257,40 +1422,39 @@ private fun contentTypeIcon(type: String) = when (type) {
     else -> Icons.Outlined.ChatBubbleOutline
 }
 
+private fun contentTypeLabelRes(type: String): Int = when (type) {
+    "photo" -> R.string.chat_media_photo
+    "video" -> R.string.chat_media_video
+    "document" -> R.string.chat_media_document
+    "audio" -> R.string.chat_media_audio
+    "voice" -> R.string.chat_media_voice
+    "animation" -> R.string.chat_media_animation
+    "sticker" -> R.string.chat_media_sticker
+    "video_note" -> R.string.chat_media_video_note
+    "contact" -> R.string.chat_media_contact
+    "location" -> R.string.chat_media_location
+    "poll" -> R.string.chat_media_poll
+    "service" -> R.string.chat_media_service
+    "call" -> R.string.chat_media_call
+    "story" -> R.string.chat_media_story
+    else -> R.string.chat_media_other
+}
+
 @Composable
-private fun contentTypeLabel(type: String): String = stringResource(
-    when (type) {
-        "photo" -> R.string.chat_media_photo
-        "video" -> R.string.chat_media_video
-        "document" -> R.string.chat_media_document
-        "audio" -> R.string.chat_media_audio
-        "voice" -> R.string.chat_media_voice
-        "animation" -> R.string.chat_media_animation
-        "sticker" -> R.string.chat_media_sticker
-        "video_note" -> R.string.chat_media_video_note
-        "contact" -> R.string.chat_media_contact
-        "location" -> R.string.chat_media_location
-        "poll" -> R.string.chat_media_poll
-        "service" -> R.string.chat_media_service
-        "call" -> R.string.chat_media_call
-        "story" -> R.string.chat_media_story
-        else -> R.string.chat_media_other
-    }
-)
+private fun contentTypeLabel(type: String): String = stringResource(contentTypeLabelRes(type))
+
+private fun messageCopyText(context: Context, message: TelegramMessage): String {
+    return message.text.ifBlank { message.mediaName.orEmpty() }
+        .ifBlank { context.getString(contentTypeLabelRes(message.contentType)) }
+}
 
 @Composable
 private fun Composer(
     text: String,
     onTextChange: (String) -> Unit,
-    textMode: String,
-    onTextModeChange: (String) -> Unit,
     directory: DirectorySource?,
     attachments: List<PendingAttachment>,
-    captionAvailable: Boolean,
-    onUseCaption: () -> Unit,
-    onPickDirectory: () -> Unit,
-    onPickFile: () -> Unit,
-    onPickMedia: () -> Unit,
+    onAddClick: () -> Unit,
     onRemoveAttachment: (PendingAttachment) -> Unit,
     onClearAttachments: () -> Unit,
     onClearDirectory: () -> Unit,
@@ -1331,62 +1495,7 @@ private fun Composer(
                 Spacer(Modifier.height(8.dp))
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilterChip(
-                    selected = textMode == "caption",
-                    onClick = { onTextModeChange("caption") },
-                    label = { Text(stringResource(R.string.chat_text_as_caption)) }
-                )
-                FilterChip(
-                    selected = textMode == "separate",
-                    onClick = { onTextModeChange("separate") },
-                    label = { Text(stringResource(R.string.chat_text_as_message)) }
-                )
-                if (captionAvailable) {
-                    FilterChip(
-                        selected = false,
-                        onClick = onUseCaption,
-                        label = { Text(stringResource(R.string.chat_use_caption_file)) }
-                    )
-                }
-            }
-
             Spacer(Modifier.height(4.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                ComposerAction(
-                    icon = Icons.Rounded.Folder,
-                    label = stringResource(R.string.chat_attach_directory),
-                    enabled = actionsEnabled,
-                    onClick = onPickDirectory,
-                    modifier = Modifier.weight(1f)
-                )
-                ComposerAction(
-                    icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                    label = stringResource(R.string.chat_attach_file),
-                    enabled = actionsEnabled,
-                    onClick = onPickFile,
-                    modifier = Modifier.weight(1f)
-                )
-                ComposerAction(
-                    icon = Icons.Rounded.PhotoLibrary,
-                    label = stringResource(R.string.chat_attach_media),
-                    enabled = actionsEnabled,
-                    onClick = onPickMedia,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Spacer(Modifier.height(8.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1402,6 +1511,17 @@ private fun Composer(
                     maxLines = 4,
                     shape = RoundedCornerShape(20.dp)
                 )
+                FilledTonalIconButton(
+                    onClick = onAddClick,
+                    enabled = actionsEnabled,
+                    modifier = Modifier.size(56.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Add,
+                        contentDescription = stringResource(R.string.chat_add_attachment),
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
                 FilledTonalButton(
                     onClick = onSend,
                     enabled = sendEnabled,
@@ -1418,31 +1538,6 @@ private fun Composer(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ComposerAction(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier
-) {
-    FilledTonalButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.height(48.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp)
-    ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(5.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }
 
@@ -1607,11 +1702,40 @@ private fun AttachmentCard(attachment: PendingAttachment, onRemove: () -> Unit) 
 @Composable
 private fun LogsScreen(onBack: () -> Unit) {
     val logs by BotRuntime.logs.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    fun copyAll() {
+        if (logs.isEmpty()) return
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(
+            ClipData.newPlainText("Local Bot API logs", logs.joinToString("\n"))
+        )
+        Toast.makeText(context, R.string.logs_copied, Toast.LENGTH_SHORT).show()
+    }
+
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(
             title = stringResource(R.string.chat_logs),
             onBack = onBack
-        )
+        ) {
+            TextButton(
+                onClick = ::copyAll,
+                enabled = logs.isNotEmpty(),
+                contentPadding = PaddingValues(horizontal = 8.dp)
+            ) {
+                Text(stringResource(R.string.action_copy))
+            }
+            TextButton(
+                onClick = {
+                    BotRuntime.clearLogs()
+                    Toast.makeText(context, R.string.logs_cleared, Toast.LENGTH_SHORT).show()
+                },
+                enabled = logs.isNotEmpty(),
+                contentPadding = PaddingValues(horizontal = 8.dp)
+            ) {
+                Text(stringResource(R.string.action_clear))
+            }
+        }
         HorizontalDivider()
         if (logs.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1627,7 +1751,7 @@ private fun LogsScreen(onBack: () -> Unit) {
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(logs) { line ->
+                itemsIndexed(logs) { _, line ->
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)

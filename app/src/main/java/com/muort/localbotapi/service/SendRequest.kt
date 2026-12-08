@@ -8,7 +8,6 @@ data class SendRequest(
     val requestId: String,
     val target: ActiveSelection,
     val text: String,
-    val textMode: String,
     val items: List<SendRequestItem>,
     val parseMode: String,
     val disableNotification: Boolean,
@@ -22,7 +21,6 @@ data class SendRequest(
             .put("chatId", target.chatId ?: JSONObject.NULL)
             .put("threadId", target.threadId ?: JSONObject.NULL))
         .put("text", text)
-        .put("textMode", textMode)
         .put("items", JSONArray().apply { items.forEach { put(it.toJson()) } })
         .put("parseMode", parseMode)
         .put("disableNotification", disableNotification)
@@ -47,7 +45,6 @@ data class SendRequest(
                     threadId = if (targetJson.isNull("threadId")) null else targetJson.optString("threadId").takeIf { it.isNotBlank() }
                 ),
                 text = json.optString("text"),
-                textMode = json.optString("textMode", "caption"),
                 items = items,
                 parseMode = json.optString("parseMode"),
                 disableNotification = json.optBoolean("disableNotification", false),

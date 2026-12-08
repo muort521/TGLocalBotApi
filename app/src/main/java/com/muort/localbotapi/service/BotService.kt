@@ -44,11 +44,14 @@ class BotService : Service() {
         const val ACTION_RESTART = "com.muort.localbotapi.action.RESTART"
         const val ACTION_SELECT_TARGET = "com.muort.localbotapi.action.SELECT_TARGET"
         const val ACTION_LOAD_HISTORY = "com.muort.localbotapi.action.LOAD_HISTORY"
+        const val ACTION_CLEAR_HISTORY = "com.muort.localbotapi.action.CLEAR_HISTORY"
+        const val ACTION_HIDE_MESSAGES = "com.muort.localbotapi.action.HIDE_MESSAGES"
 
         const val EXTRA_CREDENTIAL_ID = "credential_id"
         const val EXTRA_BOT_ID = "bot_id"
         const val EXTRA_CHAT_ID = "chat_id"
         const val EXTRA_THREAD_ID = "thread_id"
+        const val EXTRA_MESSAGE_IDS = "message_ids"
         const val EXTRA_SEND_REQUEST = "send_request"
     }
 
@@ -106,6 +109,24 @@ class BotService : Service() {
                     getString(R.string.notification_text_idle)
                 )
                 scope.launch { loadHistoryInternal(intent) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_CLEAR_HISTORY -> {
+                ensureForeground(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_idle)
+                )
+                scope.launch { clearHistoryInternal(intent) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_HIDE_MESSAGES -> {
+                ensureForeground(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_idle)
+                )
+                scope.launch { hideMessagesInternal(intent) }
                 return START_NOT_STICKY
             }
 
@@ -443,13 +464,60 @@ class BotService : Service() {
         BotRuntime.log("Service stopped")
     }
 
-    private suspend fun loadHistoryInternal(intent: Intent?) {
-        val selection = ActiveSelection(
-            credentialId = intent?.getStringExtra(EXTRA_CREDENTIAL_ID)?.takeIf { it.isNotBlank() },
-            botId = intent?.getStringExtra(EXTRA_BOT_ID)?.takeIf { it.isNotBlank() },
-            chatId = intent?.getStringExtra(EXTRA_CHAT_ID)?.takeIf { it.isNotBlank() },
-            threadId = intent?.getStringExtra(EXTRA_THREAD_ID)?.takeIf { it.isNotBlank() }
+    private suspend fun clearHistoryInternal(intent: Intent?) {
+        val selection = selectionFromIntent(intent)
+        val app = store.loadApp()
+        val target = app.resolveTarget()
+        if (target == null || !target.selectionMatches(selection)) {
+            BotRuntime.log("Clear history ignored: target changed")
+            return
+        }
+        val chatId = target.chat.chatId.toLongOrNull() ?: 0L
+        if (chatId == 0L) {
+            BotRuntime.log("Clear history ignored: invalid chat id")
+            return
+        }
+        messageStore.clear(target.sessionKey, chatId, target.thread.threadId)
+        BotRuntime.historySnapshots.tryEmit(
+            ChatHistorySnapshot(
+                targetKey = target.uiKey,
+                chatId = chatId,
+                messages = emptyList()
+            )
         )
+        BotRuntime.log("Local chat history cleared")
+    }
+
+    private suspend fun hideMessagesInternal(intent: Intent?) {
+        val selection = selectionFromIntent(intent)
+        val ids = intent?.getStringExtra(EXTRA_MESSAGE_IDS)
+            ?.split(',')
+            ?.mapNotNull { it.trim().toLongOrNull() }
+            ?.toSet()
+            .orEmpty()
+        if (ids.isEmpty()) return
+        val app = store.loadApp()
+        val target = app.resolveTarget()
+        if (target == null || !target.selectionMatches(selection)) {
+            BotRuntime.log("Delete messages ignored: target changed")
+            return
+        }
+        val chatId = target.chat.chatId.toLongOrNull() ?: 0L
+        if (chatId == 0L) return
+        messageStore.hide(target.sessionKey, chatId, target.thread.threadId, ids)
+        BotRuntime.log("Deleted ${ids.size} local message(s)")
+        loadHistoryInternal(intent)
+    }
+
+    private fun selectionFromIntent(intent: Intent?): ActiveSelection = ActiveSelection(
+        credentialId = intent?.getStringExtra(EXTRA_CREDENTIAL_ID)?.takeIf { it.isNotBlank() },
+        botId = intent?.getStringExtra(EXTRA_BOT_ID)?.takeIf { it.isNotBlank() },
+        chatId = intent?.getStringExtra(EXTRA_CHAT_ID)?.takeIf { it.isNotBlank() },
+        threadId = intent?.getStringExtra(EXTRA_THREAD_ID)?.takeIf { it.isNotBlank() }
+    )
+
+    private suspend fun loadHistoryInternal(intent: Intent?) {
+        val selection = selectionFromIntent(intent)
         val app = store.loadApp()
         val target = app.resolveTarget()
         if (target == null) {
@@ -500,16 +568,31 @@ class BotService : Service() {
                 BotRuntime.log("Bot API history unavailable: ${error.message}")
                 emptyList()
             }
-            val merged = (stored + recent + loaded.messages)
-                .distinctBy { it.id }
-                .sortedBy { it.id }
+            val visibleRecent = messageStore.visible(
+                target.sessionKey,
+                loaded.chatId,
+                target.thread.threadId,
+                recent
+            )
+            val visibleLoaded = messageStore.visible(
+                target.sessionKey,
+                loaded.chatId,
+                target.thread.threadId,
+                loaded.messages
+            )
+            val rawCount = (stored + visibleRecent + visibleLoaded).size
+            val merged = (stored + visibleRecent + visibleLoaded)
+                .distinctBy { it.dedupeKey }
+                .sortedWith(compareBy({ it.date }, { it.id }))
             // Persist imported updates too, otherwise the visible history
             // disappears once getUpdates no longer returns the same window.
-            val knownIds = stored.map { it.id }.toMutableSet()
-            (loaded.messages + recent)
-                .distinctBy { it.id }
+            // Deduplicate by content identity because Bot API and TDLib can
+            // expose the same channel post with different transport ids.
+            val knownKeys = stored.map { it.dedupeKey }.toMutableSet()
+            (visibleLoaded + visibleRecent)
+                .distinctBy { it.dedupeKey }
                 .forEach { message ->
-                    if (knownIds.add(message.id)) {
+                    if (knownKeys.add(message.dedupeKey)) {
                         messageStore.append(target.sessionKey, message)
                     }
                 }
@@ -528,7 +611,8 @@ class BotService : Service() {
             )
             BotRuntime.log(
                 "History ready: ${merged.size} messages " +
-                    "(TDLib ${loaded.messages.size}, cache ${stored.size}, Bot API ${recent.size})"
+                    "(TDLib ${visibleLoaded.size}, cache ${stored.size}, Bot API ${visibleRecent.size}, " +
+                    "duplicates collapsed ${rawCount - merged.size})"
             )
         } catch (e: Exception) {
             val message = e.message ?: "History load failed"

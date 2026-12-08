@@ -16,15 +16,72 @@ class MessageStore(context: Context) {
     fun load(sessionKey: String, chatId: Long, threadId: Long?): List<TelegramMessage> {
         val file = fileFor(sessionKey, chatId, threadId)
         if (!file.isFile) return emptyList()
+        val since = clearedAt(sessionKey, chatId, threadId)
+        val hiddenIds = hiddenIds(sessionKey, chatId, threadId)
         return runCatching {
             file.useLines { lines ->
                 lines.mapNotNull { line ->
                     decode(line)?.takeIf {
-                        it.chatId == chatId && threadMatches(it.threadId, threadId)
+                        it.chatId == chatId &&
+                            threadMatches(it.threadId, threadId) &&
+                            it.date >= since &&
+                            it.id !in hiddenIds
                     }
-                }.toList()
+                }.distinctBy { it.dedupeKey }.toList()
             }
         }.getOrElse { emptyList() }
+    }
+
+    fun visible(
+        sessionKey: String,
+        chatId: Long,
+        threadId: Long?,
+        messages: List<TelegramMessage>
+    ): List<TelegramMessage> {
+        val since = clearedAt(sessionKey, chatId, threadId)
+        val hiddenIds = hiddenIds(sessionKey, chatId, threadId)
+        return messages
+            .filter { it.date >= since && it.id !in hiddenIds }
+            .distinctBy { it.dedupeKey }
+    }
+
+    @Synchronized
+    fun clear(sessionKey: String, chatId: Long, threadId: Long?): Long {
+        val now = System.currentTimeMillis() / 1000L
+        fileFor(sessionKey, chatId, threadId).delete()
+        hiddenFileFor(sessionKey, chatId, threadId).delete()
+        markerFileFor(sessionKey, chatId, threadId).writeText(
+            JSONObject().put("cleared_at", now).toString()
+        )
+        return now
+    }
+
+    @Synchronized
+    fun hide(sessionKey: String, chatId: Long, threadId: Long?, messageIds: Set<Long>) {
+        if (messageIds.isEmpty()) return
+        val hidden = hiddenIds(sessionKey, chatId, threadId).toMutableSet()
+        hidden.addAll(messageIds)
+        hiddenFileFor(sessionKey, chatId, threadId).writeText(
+            hidden.joinToString("\n", postfix = "\n")
+        )
+    }
+
+    @Synchronized
+    fun clearedAt(sessionKey: String, chatId: Long, threadId: Long?): Long {
+        val file = markerFileFor(sessionKey, chatId, threadId)
+        if (!file.isFile) return 0L
+        return runCatching {
+            JSONObject(file.readText()).optLong("cleared_at", 0L)
+        }.getOrDefault(0L)
+    }
+
+    @Synchronized
+    fun hiddenIds(sessionKey: String, chatId: Long, threadId: Long?): Set<Long> {
+        val file = hiddenFileFor(sessionKey, chatId, threadId)
+        if (!file.isFile) return emptySet()
+        return runCatching {
+            file.readLines().mapNotNull { it.trim().toLongOrNull() }.toSet()
+        }.getOrDefault(emptySet())
     }
 
     @Synchronized
@@ -42,9 +99,20 @@ class MessageStore(context: Context) {
     }
 
     private fun fileFor(sessionKey: String, chatId: Long, threadId: Long?): File {
-        val safeKey = "${sessionKey}_${chatId}_${threadId ?: 0L}"
+        return File(root, "${safeKey(sessionKey, chatId, threadId)}.jsonl")
+    }
+
+    private fun markerFileFor(sessionKey: String, chatId: Long, threadId: Long?): File {
+        return File(root, "${safeKey(sessionKey, chatId, threadId)}.clear.json")
+    }
+
+    private fun hiddenFileFor(sessionKey: String, chatId: Long, threadId: Long?): File {
+        return File(root, "${safeKey(sessionKey, chatId, threadId)}.hidden")
+    }
+
+    private fun safeKey(sessionKey: String, chatId: Long, threadId: Long?): String {
+        return "${sessionKey}_${chatId}_${threadId ?: 0L}"
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
-        return File(root, "$safeKey.jsonl")
     }
 
     private fun threadMatches(stored: Long?, wanted: Long?): Boolean {
@@ -61,6 +129,7 @@ class MessageStore(context: Context) {
         .put("sender_id", message.senderId ?: 0L)
         .put("sender_kind", message.senderKind.orEmpty())
         .put("sender_name", message.senderName)
+        .put("sender_username", message.senderUsername.orEmpty())
         .put("text", message.text)
         .put("content_type", message.contentType)
         .put("media_name", message.mediaName.orEmpty())
@@ -80,6 +149,7 @@ class MessageStore(context: Context) {
             senderId = json.optLong("sender_id", 0L).takeIf { it > 0L },
             senderKind = json.optString("sender_kind").ifBlank { null },
             senderName = json.optString("sender_name"),
+            senderUsername = json.optString("sender_username").ifBlank { null },
             text = json.optString("text"),
             contentType = json.optString("content_type").ifBlank { "other" },
             mediaName = json.optString("media_name").ifBlank { null },

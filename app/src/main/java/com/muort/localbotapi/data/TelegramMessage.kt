@@ -18,6 +18,7 @@ data class TelegramMessage(
     val senderId: Long?,
     val senderKind: String?,
     val senderName: String,
+    val senderUsername: String?,
     val text: String,
     val contentType: String,
     val mediaName: String?,
@@ -35,8 +36,29 @@ data class TelegramMessage(
 
     val stableKey: String get() = "$chatId:$id"
 
+    /**
+     * Content-level identity used when the same Telegram post arrives through
+     * more than one source (TDLib live update, local JSONL cache, Bot API
+     * getUpdates). Message ids can differ between transport paths, while date,
+     * sender and body stay identical.
+     */
+    val dedupeKey: String get() = buildString {
+        append(chatId).append('|')
+        append(threadId ?: 0L).append('|')
+        append(date).append('|')
+        append(senderId ?: 0L).append('|')
+        append(senderName).append('|')
+        append(contentType).append('|')
+        append(mediaName.orEmpty()).append('|')
+        append(text)
+    }
+
     companion object {
-        fun fromJson(json: JSONObject, senderName: String): TelegramMessage {
+        fun fromJson(
+            json: JSONObject,
+            senderName: String,
+            senderUsername: String? = null
+        ): TelegramMessage {
             val content = json.optJSONObject("content")
             val type = content?.optString("@type").orEmpty()
             val parsed = parseContent(type, content)
@@ -60,6 +82,7 @@ data class TelegramMessage(
                 senderId = senderId,
                 senderKind = senderType.ifBlank { null },
                 senderName = senderName.trim(),
+                senderUsername = senderUsername?.trim()?.trimStart('@')?.takeIf { it.isNotBlank() },
                 text = parsed.first,
                 contentType = parsed.second,
                 mediaName = parsed.third,

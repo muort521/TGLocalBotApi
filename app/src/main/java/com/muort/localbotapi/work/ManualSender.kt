@@ -43,30 +43,19 @@ class ManualSender(
     ): SendSummary = withContext(Dispatchers.IO) {
         val items = request.items.map { buildItem(it) }
         val rawText = request.text.trim()
-        val separateText = request.textMode == "separate"
 
         if (items.isEmpty() && rawText.isEmpty()) {
             throw IllegalArgumentException(context.getString(R.string.error_message_empty))
         }
 
-        var textMessage = false
-        if (separateText && rawText.isNotEmpty()) {
+        if (items.isEmpty()) {
             onProgress(context.getString(R.string.status_sending_text))
             sender.sendText(rawText, sendTarget)
-            textMessage = true
-            BotRuntime.log("Caption sent as a separate text message (${rawText.length} chars)")
+            return@withContext SendSummary(files = 0, albums = 0, textMessage = true)
         }
 
-        if (items.isEmpty()) {
-            if (!separateText && rawText.isNotEmpty()) {
-                onProgress(context.getString(R.string.status_sending_text))
-                sender.sendText(rawText, sendTarget)
-                textMessage = true
-            }
-            return@withContext SendSummary(files = 0, albums = 0, textMessage = textMessage)
-        }
-
-        val caption = if (separateText) null else rawText.takeIf { it.isNotEmpty() }
+        // With attachments, any text is a caption on the final file / album item.
+        val caption = rawText.takeIf { it.isNotEmpty() }
         val batches = buildBatches(items)
         var sentFiles = 0
         var mediaMessages = 0
@@ -99,7 +88,7 @@ class ManualSender(
             mediaMessages++
         }
 
-        SendSummary(files = sentFiles, albums = mediaMessages, textMessage = textMessage)
+        SendSummary(files = sentFiles, albums = mediaMessages, textMessage = false)
     }
 
     private fun buildItem(item: SendRequestItem): SendItem {

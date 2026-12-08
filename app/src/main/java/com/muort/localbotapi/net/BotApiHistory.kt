@@ -101,6 +101,7 @@ object BotApiHistory {
             senderId = from?.optLong("id", 0L)?.takeIf { it != 0L },
             senderKind = if (from != null) "messageSenderUser" else null,
             senderName = senderName,
+            senderUsername = from?.optString("username").orEmpty().ifBlank { null },
             text = body,
             contentType = media.first,
             mediaName = media.second,

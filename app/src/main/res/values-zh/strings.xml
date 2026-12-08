@@ -16,7 +16,7 @@
     <string name="action_save">保存</string>
     <string name="action_choose_folder">选择目录</string>
     <string name="action_use_app_folder">使用应用内目录</string>
-    <string name="action_clear">清空</string>
+    <string name="action_clear">清除</string>
     <string name="toast_copied">地址已复制</string>
     <string name="toast_saved">配置已保存</string>
     <string name="busy_sending">正在发送…</string>
@@ -67,7 +67,7 @@
     <string name="media_document">文件</string>
 
     <string name="title_settings">设置</string>
-    <string name="settings_hint">凭据、网络、本地服务和发送选项都在这里；主界面只保留日常操作。</string>
+    <string name="settings_hint">凭据、网络、本地服务、显示都在这里；主界面只保留日常操作。</string>
     <string name="settings_workdir_hint">工作目录在主页选择，这里设置文案文件名。</string>
 
     <string name="section_telegram">Telegram 凭据</string>
@@ -111,10 +111,26 @@
     <string name="option_move_after_send">发送后归档到 sent/</string>
     <string name="option_auto_start">开机自动启动服务</string>
 
+    <string name="section_display">显示</string>
+    <string name="display_size_small">小</string>
+    <string name="display_size_standard">标准</string>
+    <string name="display_size_large">大</string>
+    <string name="section_appearance">外观</string>
+    <string name="appearance_system">跟随系统</string>
+    <string name="appearance_light">浅色</string>
+    <string name="appearance_dark">深色</string>
+    <string name="appearance_dynamic">动态取色</string>
+    <string name="appearance_dynamic_hint">使用系统壁纸取色</string>
+    <string name="appearance_dynamic_unavailable">Android 12 及以上可用</string>
+
     <string name="section_logs">运行日志</string>
     <string name="logs_empty">暂无日志。</string>
     <string name="action_copy_all">全选复制</string>
     <string name="logs_copied">日志已复制</string>
+    <string name="logs_clear">清除日志</string>
+    <string name="logs_cleared">日志已清除</string>
+    <string name="logs_selected_count">已选 %1$d 条</string>
+    <string name="logs_copy_selected">复制所选</string>
 
     <string name="error_credentials_required">请先填写 api_id、api_hash 和 Bot token。</string>
     <string name="error_token_format">Bot token 应包含冒号，例如 123456:ABC…</string>
@@ -155,11 +171,24 @@
     <!-- Chat workspace -->
     <string name="chat_title">聊天</string>
     <string name="chat_subtitle">聊天记录</string>
-    <string name="chat_status_running">运行中 · %1$s:%2$d</string>
+    <string name="chat_status_running">运行中</string>
     <string name="chat_status_active">已连接 · %1$s</string>
     <string name="chat_status_idle">已停止</string>
     <string name="chat_status_starting">正在启动…</string>
     <string name="chat_endpoint">本地 API · %1$s:%2$d</string>
+    <string name="chat_endpoint_local">本地 API</string>
+    <string name="chat_endpoint_lan">局域网 API</string>
+    <string name="chat_endpoint_copied">已复制 %1$s</string>
+    <string name="chat_selected_count">已选 %1$d 条</string>
+    <string name="chat_copy_selected">复制所选</string>
+    <string name="chat_delete_selected">删除所选</string>
+    <string name="chat_copied">已复制</string>
+    <string name="chat_copy_message">复制消息</string>
+    <string name="chat_add_attachment">添加附件</string>
+    <string name="chat_attach_sheet_title">发送附件</string>
+    <string name="chat_attach_sheet_hint">选择要添加到这条消息的内容</string>
+    <string name="chat_messages_deleted">已删除 %1$d 条消息</string>
+    <string name="chat_select_hint">长按消息可选择</string>
     <string name="chat_start">启动</string>
     <string name="chat_stop">停止</string>
     <string name="chat_route_hint">凭据 › Bot › Chat › Thread</string>
@@ -191,10 +220,10 @@
     <string name="chat_media_call">通话</string>
     <string name="chat_media_story">故事</string>
     <string name="chat_media_other">消息</string>
-    <string name="chat_clear_journal">清空记录</string>
-    <string name="chat_clear_confirm_title">清空本机发送记录？</string>
-    <string name="chat_clear_confirm_body">只删除当前目标的本机时间线，不会撤回已经发到 Telegram 的消息。</string>
-    <string name="chat_clear_confirm">清空</string>
+    <string name="chat_clear_journal">清理记录</string>
+    <string name="chat_clear_confirm_title">清理本地聊天记录？</string>
+    <string name="chat_clear_confirm_body">只会删除当前目标的本地时间线，不会影响 Telegram 上的消息。</string>
+    <string name="chat_clear_confirm">清理</string>
     <string name="chat_journal_sent">已发送</string>
     <string name="chat_journal_failed">发送失败</string>
     <string name="chat_journal_attachment_count">%1$d 个附件</string>
@@ -203,9 +232,6 @@
     <string name="chat_journal_directory">目录快照</string>
     <string name="chat_input_hint">给当前目标发消息…</string>
     <string name="chat_send">发送</string>
-    <string name="chat_text_as_caption">文字作为文案</string>
-    <string name="chat_text_as_message">文字单独成条</string>
-    <string name="chat_use_caption_file">使用 message.md</string>
     <string name="chat_caption_loaded">已读取 message.md</string>
     <string name="chat_caption_missing">未找到 message.md</string>
     <string name="chat_attach_directory">目录</string>
