@@ -62,15 +62,16 @@ jobs:
           rm -rf /tmp/tdlib && mkdir -p /tmp/tdlib
           tar -xzf /tmp/jniLibs.tar.gz -C /tmp/tdlib
           # 逐个核对架构，避免上游打了个错位的包被静默入库
+          # 注意 file 命令在不同版本里对 32 位 x86 的输出不一样（Intel 80386 / Intel i386），两种都认
           expect_arch() {
             case "$1" in
               arm64-v8a)   pattern="ARM aarch64" ;;
               armeabi-v7a) pattern="ARM," ;;
               x86_64)      pattern="x86-64" ;;
-              x86)         pattern="Intel 80386" ;;
+              x86)         pattern="Intel (80386|i386)" ;;
               *)           echo "::error::未知 ABI $1"; exit 1 ;;
             esac
-            if ! file -b "$2" | grep -q "$pattern"; then
+            if ! file -b "$2" | grep -qE "$pattern"; then
               echo "::error::$1 的 libtdjson.so 架构不对：$(file -b "$2")"
               exit 1
             fi
