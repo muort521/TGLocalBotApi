@@ -46,11 +46,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Add
@@ -67,7 +67,6 @@ import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Place
@@ -118,9 +117,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -2345,7 +2344,7 @@ private fun InlineKeyboard(
                             if (button.kind == "url") {
                                 Spacer(Modifier.width(4.dp))
                                 Icon(
-                                    imageVector = Icons.Rounded.OpenInNew,
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                                     contentDescription = null,
                                     modifier = Modifier.size(14.dp),
                                     tint = primary
@@ -2867,37 +2866,16 @@ private fun RichMessageText(
     modifier: Modifier = Modifier,
     fontWeight: FontWeight? = null
 ) {
-    val uriHandler = LocalUriHandler.current
     val codeBackground = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
     val annotated = remember(text, entities, color, linkColor, codeBackground) {
         buildMessageAnnotated(text, entities, color, linkColor, codeBackground)
     }
     if (annotated.isEmpty()) return
-    val hasLinks = remember(annotated) {
-        annotated.getStringAnnotations("URL", 0, annotated.length).isNotEmpty()
-    }
-    val textStyle = style.copy(color = color, fontWeight = fontWeight ?: style.fontWeight)
-    if (hasLinks) {
-        ClickableText(
-            text = annotated,
-            style = textStyle,
-            modifier = modifier,
-            onClick = { offset ->
-                val annotation = annotated
-                    .getStringAnnotations("URL", offset, offset)
-                    .firstOrNull()
-                if (annotation != null && annotation.item.isNotBlank()) {
-                    runCatching { uriHandler.openUri(annotation.item) }
-                }
-            }
-        )
-    } else {
-        Text(
-            text = annotated,
-            style = textStyle,
-            modifier = modifier
-        )
-    }
+    Text(
+        text = annotated,
+        style = style.copy(color = color, fontWeight = fontWeight ?: style.fontWeight),
+        modifier = modifier
+    )
 }
 
 private fun buildMessageAnnotated(
@@ -2967,7 +2945,7 @@ private fun buildMessageAnnotated(
                                 start,
                                 end
                             )
-                            addStringAnnotation("URL", target, start, end)
+                            addLink(LinkAnnotation.Url(target), start, end)
                         }
                     }
                 }
@@ -3112,7 +3090,7 @@ private fun AnnotatedString.Builder.appendMarkdownInline(
                     )
                     append(label)
                     pop()
-                    addStringAnnotation("URL", url, start, length)
+                    addLink(LinkAnnotation.Url(url), start, length)
                     i = closeUrl + 1
                 } else {
                     append('[')
@@ -3132,7 +3110,7 @@ private fun AnnotatedString.Builder.appendMarkdownInline(
                 )
                 append(url)
                 pop()
-                addStringAnnotation("URL", url, start, length)
+                addLink(LinkAnnotation.Url(url), start, length)
                 i = end
             }
             rest.startsWith("*") || rest.startsWith("_") -> {
