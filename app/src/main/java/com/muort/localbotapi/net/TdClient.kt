@@ -803,6 +803,25 @@ class TdClient(
         )
     }
 
+    /**
+     * Fetches a message from TDLib's local database. Used to re-resolve current
+     * file ids after a TDLib restart, because persisted `td:` ids can become stale.
+     */
+    suspend fun getMessage(chatId: Long, messageId: Long): JSONObject? {
+        return runCatching {
+            request(
+                JSONObject()
+                    .put("@type", "getMessage")
+                    .put("chat_id", chatId)
+                    .put("message_id", messageId),
+                15_000L
+            )
+        }.getOrElse {
+            BotRuntime.log("TDLib getMessage failed: ${it.message}")
+            null
+        }?.takeIf { it.optLong("id", 0L) != 0L }
+    }
+
     /** Returns the sender's avatar file key/path for a user id (cached across calls). */
     suspend fun senderAvatar(userId: Long): SenderAvatar? {
         val key = "messageSenderUser:$userId"

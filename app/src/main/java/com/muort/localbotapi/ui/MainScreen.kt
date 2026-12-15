@@ -453,6 +453,8 @@ private fun ChatWorkspace(
         if (mediaPaths.containsKey(key)) return
         val intent = selectionFilledIntent(BotService.ACTION_LOAD_MEDIA) ?: return
         intent.putExtra(BotService.EXTRA_FILE_KEY, key)
+        intent.putExtra(BotService.EXTRA_NUMERIC_CHAT_ID, resolvedChatId ?: message.chatId)
+        intent.putExtra(BotService.EXTRA_MESSAGE_ID, message.id)
         loadingKeys = loadingKeys + key
         ContextCompat.startForegroundService(context, intent)
     }
@@ -478,6 +480,8 @@ private fun ChatWorkspace(
             ?: defaultMediaMime(message.contentType)
         val intent = selectionFilledIntent(BotService.ACTION_DOWNLOAD_MEDIA) ?: return
         intent.putExtra(BotService.EXTRA_FILE_KEY, fileKey)
+        intent.putExtra(BotService.EXTRA_NUMERIC_CHAT_ID, resolvedChatId ?: message.chatId)
+        intent.putExtra(BotService.EXTRA_MESSAGE_ID, message.id)
         intent.putExtra(BotService.EXTRA_FILE_NAME, fileName)
         intent.putExtra(BotService.EXTRA_MIME_TYPE, mime.orEmpty())
         ContextCompat.startForegroundService(context, intent)

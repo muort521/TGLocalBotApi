@@ -102,6 +102,34 @@ data class TelegramMessage(
     val dedupeKey: String get() = "$editMatchKey|$text"
 
     companion object {
+        data class TdContentMedia(
+            val contentType: String,
+            val mediaFileId: Int,
+            val previewFileId: Int,
+            val mediaPath: String?,
+            val previewPath: String?
+        )
+
+        /** Returns (mediaFileId, previewFileId) parsed from a TDLib message content object. */
+        fun extractFileIds(content: JSONObject?): Pair<Int, Int> {
+            if (content == null) return 0 to 0
+            val parsed = parseContent(content.optString("@type"), content)
+            return parsed.mediaFileId to parsed.previewFileId
+        }
+
+        /** Returns fresh file ids and already-downloaded local paths from TDLib message content. */
+        fun extractContentMedia(content: JSONObject?): TdContentMedia {
+            if (content == null) return TdContentMedia("", 0, 0, null, null)
+            val parsed = parseContent(content.optString("@type"), content)
+            return TdContentMedia(
+                contentType = parsed.contentType,
+                mediaFileId = parsed.mediaFileId,
+                previewFileId = parsed.previewFileId,
+                mediaPath = parsed.mediaPath,
+                previewPath = parsed.previewPath
+            )
+        }
+
         fun fromJson(
             json: JSONObject,
             senderName: String,

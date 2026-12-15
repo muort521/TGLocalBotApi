@@ -748,6 +748,32 @@ class BotService : Service() {
         BotRuntime.notice(getString(R.string.chat_callback_sent))
     }
 
+    /**
+     * Resolves a file key to a local path; when a stale `td:` id or the cloud
+     * 20 MB `tg:` limit fails, asks TDLib for the message again to get the
+     * current large-file id (`td:`) and retries through MTProto.
+     */
+    private suspend fun fetchFileToLocalResolved(
+        fileKey: String,
+        chatId: Long,
+        messageId: Long,
+        timeoutMillis: Long
+    ): String {
+        try {
+            return fetchFileToLocal(fileKey, timeoutMillis)
+        } catch (e: Exception) {
+            val reason = e.message.orEmpty()
+            if (chatId == 0L || messageId == 0L) throw e
+            val client = activeTdClient() ?: throw e
+            val raw = client.getMessage(chatId, toTdMessageId(messageId))
+            val fileIds = TelegramMessage.extractFileIds(raw?.optJSONObject("content"))
+            val tdFileId = fileIds.first.takeIf { it > 0 } ?: fileIds.second.takeIf { it > 0 }
+            if (tdFileId == null) throw e
+            BotRuntime.log("Retrying media via TDLib message: td:$tdFileId (after $reason)")
+            return fetchFileToLocal("td:$tdFileId", timeoutMillis)
+        }
+    }
+
     /** Resolves any file key ("td:<id>" or "tg:<file_id>") into a local file path. */
     private suspend fun fetchFileToLocal(fileKey: String, timeoutMillis: Long = 600_000L): String {
         return when {
@@ -836,12 +862,16 @@ class BotService : Service() {
             BotRuntime.notice(getString(R.string.chat_download_unavailable))
             return
         }
+        val chatId = intent?.getLongExtra(EXTRA_NUMERIC_CHAT_ID, 0L) ?: 0L
+        val messageId = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
         val requestedName = intent?.getStringExtra(EXTRA_FILE_NAME).orEmpty().trim()
         val mime = intent?.getStringExtra(EXTRA_MIME_TYPE)?.trim().orEmpty()
         try {
             val startLabel = requestedName.ifBlank { "file" }
             BotRuntime.notice(getString(R.string.chat_download_started, startLabel))
-            val path = fetchFileToLocal(fileKey, 600_000L)
+            BotRuntime.log("Media download requested: $fileKey")
+            val path = fetchFileToLocalResolved(fileKey, chatId, messageId, 1_800_000L)
+            BotRuntime.publishMediaPath(fileKey, path)
             val source = File(path)
             if (!source.isFile) throw IllegalStateException("downloaded file is missing")
             val fileName = requestedName.ifBlank { source.name }
@@ -863,8 +893,12 @@ class BotService : Service() {
         val fileKey = intent?.getStringExtra(EXTRA_FILE_KEY).orEmpty()
         if (fileKey.isBlank()) return
         if (BotRuntime.mediaPaths.value.containsKey(fileKey)) return
+        val chatId = intent?.getLongExtra(EXTRA_NUMERIC_CHAT_ID, 0L) ?: 0L
+        val messageId = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
+        BotRuntime.log("Media load requested: $fileKey")
         try {
-            fetchFileToLocal(fileKey, 300_000L)
+            val path = fetchFileToLocalResolved(fileKey, chatId, messageId, 1_200_000L)
+            BotRuntime.publishMediaPath(fileKey, path)
             BotRuntime.log("Media loaded: $fileKey")
         } catch (e: Exception) {
             val reason = e.message ?: "Unknown error"
@@ -1038,12 +1072,44 @@ class BotService : Service() {
                 .toSet()
             val visibleRecentFiltered = visibleRecent.filterNot { it.editMatchKey in editedKeys }
             val rawCount = (stored + visibleRecentFiltered + visibleLoaded).size
-            // Prefer the TDLib copy (it carries media file ids / local paths) over the
-            // older JSONL cache entry for the same post.
-            val merged = (visibleLoaded + visibleRecentFiltered + stored)
-                .distinctBy { it.dedupeKey }
+            // Merge copies of the same post across TDLib, local cache and Bot API.
+            // A cloud Bot API copy only has a 20 MB-limited `tg:` file id, while the
+            // TDLib/local copy carries the `td:` file id that can download large files;
+            // always keep the TDLib media keys and fill any missing metadata from peers.
+            val merged = (visibleLoaded + stored + visibleRecentFiltered)
+                .groupBy { it.dedupeKey }
+                .values
+                .map { copies ->
+                    val primary = copies.firstOrNull { it.hasTdMedia } ?: copies.first()
+                    val mediaSource = copies.firstOrNull { it.mediaFileKey?.startsWith("td:") == true }
+                        ?: copies.firstOrNull { !it.mediaFileKey.isNullOrBlank() }
+                    val previewSource = copies.firstOrNull { it.previewFileKey?.startsWith("td:") == true }
+                        ?: copies.firstOrNull { !it.previewFileKey.isNullOrBlank() }
+                    primary.copy(
+                        previewFileKey = previewSource?.previewFileKey ?: primary.previewFileKey,
+                        previewPath = primary.previewPath?.takeIf { it.isNotBlank() }
+                            ?: previewSource?.previewPath,
+                        mediaFileKey = mediaSource?.mediaFileKey ?: primary.mediaFileKey,
+                        mediaPath = primary.mediaPath?.takeIf { it.isNotBlank() }
+                            ?: mediaSource?.mediaPath,
+                        mediaSize = if (primary.mediaSize > 0) primary.mediaSize
+                            else (mediaSource?.mediaSize ?: 0L),
+                        mediaWidth = if (primary.mediaWidth > 0) primary.mediaWidth
+                            else (mediaSource?.mediaWidth ?: 0),
+                        mediaHeight = if (primary.mediaHeight > 0) primary.mediaHeight
+                            else (mediaSource?.mediaHeight ?: 0),
+                        mediaDuration = if (primary.mediaDuration > 0) primary.mediaDuration
+                            else (mediaSource?.mediaDuration ?: 0),
+                        mediaMime = primary.mediaMime?.takeIf { it.isNotBlank() }
+                            ?: mediaSource?.mediaMime,
+                        mediaName = primary.mediaName?.takeIf { it.isNotBlank() }
+                            ?: mediaSource?.mediaName
+                    )
+                }
                 .sortedWith(compareBy({ it.date }, { it.id }))
-            seedCachedMedia(client, merged)
+            val hydrated = rehydrateTdMedia(client, merged)
+            seedCloudMediaFromTd(client, hydrated)
+            seedCachedMedia(client, hydrated)
             // Persist imported updates too, otherwise the visible history
             // disappears once getUpdates no longer returns the same window.
             // Deduplicate by content identity because Bot API and TDLib can
@@ -1065,7 +1131,7 @@ class BotService : Service() {
                 ChatHistorySnapshot(
                     targetKey = key,
                     chatId = loaded.chatId,
-                    messages = merged,
+                    messages = hydrated,
                     notice = notice
                 )
             )
@@ -1086,6 +1152,125 @@ class BotService : Service() {
                 )
             )
         }
+    }
+
+    /**
+     * TDLib `file.id` values saved in the local JSONL cache can be stale or even
+     * collide with another message's file after a restart. Re-read every message
+     * that carries `td:` keys from TDLib and replace them with the file ids and
+     * completed local paths from the current session before seeding media paths.
+     */
+    private suspend fun rehydrateTdMedia(
+        client: TdClient,
+        messages: List<TelegramMessage>
+    ): List<TelegramMessage> {
+        var updatedCount = 0
+        val result = messages.map { message ->
+            if (!message.hasTdMedia || message.chatId == 0L || message.id == 0L) {
+                return@map message
+            }
+            val raw = client.getMessage(message.chatId, toTdMessageId(message.id))
+                ?: return@map message
+            val content = raw.optJSONObject("content") ?: return@map message
+            val media = TelegramMessage.extractContentMedia(content)
+            if (media.mediaFileId <= 0 && media.previewFileId <= 0 &&
+                media.mediaPath.isNullOrBlank() && media.previewPath.isNullOrBlank()
+            ) {
+                return@map message
+            }
+            if (media.contentType.isNotBlank() && media.contentType != "other" &&
+                message.contentType.isNotBlank() && media.contentType != message.contentType
+            ) {
+                BotRuntime.log(
+                    "Skip TDLib media rehydrate type mismatch: ${message.id} " +
+                        "${message.contentType} -> ${media.contentType}"
+                )
+                return@map message
+            }
+            val updated = message.copy(
+                previewFileKey = TelegramMessage.tdFileKey(media.previewFileId)
+                    ?: message.previewFileKey,
+                previewPath = media.previewPath?.takeIf { File(it).isFile }
+                    ?: message.previewPath,
+                mediaFileKey = TelegramMessage.tdFileKey(media.mediaFileId)
+                    ?: message.mediaFileKey,
+                mediaPath = media.mediaPath?.takeIf { File(it).isFile }
+                    ?: message.mediaPath
+            )
+            if (updated.previewFileKey != message.previewFileKey ||
+                updated.mediaFileKey != message.mediaFileKey ||
+                updated.previewPath != message.previewPath ||
+                updated.mediaPath != message.mediaPath
+            ) {
+                updatedCount++
+                BotRuntime.log(
+                    "TDLib media rehydrated: ${message.id} " +
+                        "${message.mediaFileKey}/${message.previewFileKey} -> " +
+                        "${updated.mediaFileKey}/${updated.previewFileKey}" +
+                        if (!updated.mediaPath.isNullOrBlank()) " (cached)" else ""
+                )
+            }
+            updated
+        }
+        BotRuntime.log("TDLib media rehydration done: $updatedCount updated")
+        return result
+    }
+
+    /**
+     * History loaded from cloud Bot API stores only `tg:<file_id>` keys, even
+     * when the file itself was fetched through TDLib into the TDLib cache
+     * (large videos). Resolve those messages once via TDLib `getMessage` and
+     * publish its completed local path under the original cloud keys.
+     */
+    private suspend fun seedCloudMediaFromTd(
+        client: TdClient,
+        messages: List<TelegramMessage>
+    ) {
+        var restored = 0
+        for (message in messages) {
+            val mediaKey = message.mediaFileKey?.takeIf { it.startsWith("tg:") }
+            val previewKey = message.previewFileKey?.takeIf { it.startsWith("tg:") }
+            if (mediaKey == null && previewKey == null) continue
+            if (message.chatId == 0L || message.id == 0L) continue
+            val mediaReady = mediaKey == null ||
+                File(BotRuntime.mediaPaths.value[mediaKey].orEmpty()).isFile ||
+                File(message.mediaPath.orEmpty()).isFile
+            val previewReady = previewKey == null ||
+                File(BotRuntime.mediaPaths.value[previewKey].orEmpty()).isFile ||
+                File(message.previewPath.orEmpty()).isFile
+            if (mediaReady && previewReady) continue
+            val raw = client.getMessage(message.chatId, toTdMessageId(message.id))
+                ?: continue
+            val content = raw.optJSONObject("content") ?: continue
+            val td = TelegramMessage.extractContentMedia(content)
+            if (td.contentType.isNotBlank() && td.contentType != "other" &&
+                message.contentType.isNotBlank() && td.contentType != message.contentType
+            ) {
+                continue
+            }
+            val tdMediaPath = td.mediaPath?.takeIf { File(it).isFile }
+                ?: td.mediaFileId.takeIf { it > 0 }?.let { fileId ->
+                    runCatching { client.cachedFilePath(fileId) }.getOrNull()
+                }
+            val tdPreviewPath = td.previewPath?.takeIf { File(it).isFile }
+                ?: td.previewFileId.takeIf { it > 0 }?.let { fileId ->
+                    runCatching { client.cachedFilePath(fileId) }.getOrNull()
+                }
+            var changed = false
+            if (mediaKey != null && !mediaReady && !tdMediaPath.isNullOrBlank()) {
+                BotRuntime.publishMediaPath(mediaKey, tdMediaPath)
+                changed = true
+            }
+            if (previewKey != null && !previewReady && !tdPreviewPath.isNullOrBlank()) {
+                BotRuntime.publishMediaPath(previewKey, tdPreviewPath)
+                changed = true
+            }
+            if (changed) {
+                restored++
+                BotRuntime.log("Cloud media restored via TDLib: ${message.id} (cached)")
+            }
+        }
+        BotRuntime.log("Cloud media rehydration done: $restored updated")
     }
 
     /**
