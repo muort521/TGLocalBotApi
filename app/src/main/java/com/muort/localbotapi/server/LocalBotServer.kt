@@ -2,6 +2,12 @@ package com.muort.localbotapi.server
 
 import android.content.Context
 import com.muort.localbotapi.BuildConfig
+import com.muort.localbotapi.botapi.BotApiDispatcher
+import com.muort.localbotapi.botapi.BotApiException
+import com.muort.localbotapi.botapi.BotApiRequest
+import com.muort.localbotapi.botapi.ReplyMarkupMapper
+import com.muort.localbotapi.botapi.WebhookWorker
+import com.muort.localbotapi.botapi.toBotApiException
 import com.muort.localbotapi.config.AppConfigV2
 import com.muort.localbotapi.config.BotConfig
 import com.muort.localbotapi.core.BotRuntime
@@ -20,6 +26,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 
 class LocalBotServer(
     hostname: String,
@@ -31,6 +41,14 @@ class LocalBotServer(
     private val tdProvider: () -> TdClient?,
     private val sendWorkingDir: () -> JSONObject
 ) : NanoHTTPD(hostname, port) {
+
+    private val botApi = BotApiDispatcher(context, configProvider, tdProvider)
+    private val webhookWorker = WebhookWorker(context) { configProvider().botToken }
+    private val downloadTimeoutMs = 30 * 60 * 1000L
+
+    fun startWorker() = webhookWorker.start()
+
+    fun stopWorker() = webhookWorker.stop()
 
     override fun serve(session: IHTTPSession): Response {
         return try {
@@ -59,6 +77,7 @@ class LocalBotServer(
             when {
                 uri == "/" || uri == "/health" -> handleHealth()
                 uri == "/local/send" -> handleLocalSend(session)
+                uri.startsWith("/file/bot") -> handleFileDownload(session, uri)
                 uri.startsWith("/bot") -> handleBotApi(session, uri)
                 else -> errorResponse(Response.Status.NOT_FOUND, 404, "Not found")
             }
@@ -137,6 +156,143 @@ class LocalBotServer(
         }
     }
 
+    private fun handleFileDownload(session: IHTTPSession, uri: String): Response {
+        if (session.method != Method.GET) {
+            return errorResponse(Response.Status.BAD_REQUEST, 400, "GET is required")
+        }
+        val config = configProvider()
+        val path = uri.removePrefix("/file/bot")
+        val token = path.substringBefore('/')
+        if (!constantTimeEquals(token, config.botToken.trim())) {
+            return errorResponse(Response.Status.UNAUTHORIZED, 401, "Unauthorized")
+        }
+        val relative = path.substringAfter('/', "")
+        if (relative.startsWith("tg/")) {
+            return serveCloudFile(config, relative.removePrefix("tg/").substringBefore('/'))
+        }
+        if (!relative.startsWith("td/")) {
+            return errorResponse(Response.Status.NOT_FOUND, 404, "File not found")
+        }
+        val fileId = relative.removePrefix("td/").substringBefore('/').toIntOrNull()
+            ?: return errorResponse(Response.Status.BAD_REQUEST, 400, "Invalid file path")
+        val td = tdProvider()
+            ?: return errorResponse(Response.Status.SERVICE_UNAVAILABLE, 503, "TDLib is not connected")
+
+        return try {
+            val file = runTd {
+                td.call(
+                    "downloadFile",
+                    JSONObject()
+                        .put("file_id", fileId)
+                        .put("priority", 1)
+                        .put("offset", 0L)
+                        .put("limit", 0L)
+                        .put("synchronous", true),
+                    downloadTimeoutMs
+                )
+            }
+            val localPath = file.optJSONObject("local")?.optString("path").orEmpty()
+            val local = File(localPath)
+            if (localPath.isBlank() || !local.isFile) {
+                return errorResponse(Response.Status.NOT_FOUND, 404, "File is not available")
+            }
+            BotRuntime.publishMediaPath("td:$fileId", local.absolutePath)
+            localFileResponse(local)
+        } catch (e: Exception) {
+            errorFromException(e)
+        }
+    }
+
+    /** Serves a cloud Bot API file (`tg:<file_id>` route), downloading to media_cache on demand. */
+    private fun serveCloudFile(config: BotConfig, encodedFileId: String): Response {
+        val fileId = runCatching { URLDecoder.decode(encodedFileId, "UTF-8") }.getOrDefault("")
+        if (fileId.isBlank()) {
+            return errorResponse(Response.Status.BAD_REQUEST, 400, "Invalid file path")
+        }
+        val token = config.botToken.trim()
+        if (token.isBlank()) {
+            return errorResponse(Response.Status.SERVICE_UNAVAILABLE, 503, "Bot token is not configured")
+        }
+        val destDir = File(context.filesDir, "media_cache").apply { mkdirs() }
+        val prefix = fileId.hashCode().toUInt().toString(16)
+        val cached = destDir.listFiles()?.firstOrNull {
+            it.isFile && it.name.startsWith("${prefix}_")
+        }
+        if (cached != null) {
+            BotRuntime.publishMediaPath("tg:$fileId", cached.absolutePath)
+            return localFileResponse(cached)
+        }
+        return try {
+            val getFileUrl = URL(
+                "https://api.telegram.org/bot$token/getFile?file_id=" +
+                    URLEncoder.encode(fileId, "UTF-8")
+            )
+            val meta = (getFileUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                setRequestProperty("Accept", "application/json")
+            }.let { connection ->
+                try {
+                    val code = connection.responseCode
+                    val body = (if (code in 200..299) connection.inputStream else connection.errorStream)
+                        ?.bufferedReader()
+                        ?.use { it.readText() }
+                        .orEmpty()
+                    JSONObject(body)
+                } finally {
+                    connection.disconnect()
+                }
+            }
+            if (!meta.optBoolean("ok", false)) {
+                val description = meta.optString("description").ifBlank { "getFile failed" }
+                return errorResponse(Response.Status.NOT_FOUND, 404, description)
+            }
+            val filePath = meta.optJSONObject("result")?.optString("file_path").orEmpty()
+            if (filePath.isBlank()) {
+                return errorResponse(Response.Status.NOT_FOUND, 404, "File path is missing")
+            }
+            val fileUrl = URL("https://api.telegram.org/file/bot$token/$filePath")
+            val connection = (fileUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 20_000
+                readTimeout = 120_000
+            }
+            val suffix = filePath.substringAfterLast('/').take(80).ifBlank { "file" }
+            val dest = File(destDir, "${prefix}_$suffix")
+            try {
+                val code = connection.responseCode
+                if (code !in 200..299) {
+                    return errorResponse(Response.Status.NOT_FOUND, 404, "File download failed with HTTP $code")
+                }
+                val temp = File(destDir, "${dest.name}.part")
+                connection.inputStream.use { input ->
+                    temp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (dest.exists()) dest.delete()
+                if (!temp.renameTo(dest)) {
+                    temp.copyTo(dest, overwrite = true)
+                    temp.delete()
+                }
+            } finally {
+                connection.disconnect()
+            }
+            BotRuntime.publishMediaPath("tg:$fileId", dest.absolutePath)
+            localFileResponse(dest)
+        } catch (e: Exception) {
+            errorFromException(e)
+        }
+    }
+
+    private fun localFileResponse(file: File): Response {
+        return NanoHTTPD.newFixedLengthResponse(
+            Response.Status.OK,
+            MediaTypes.mimeFor(file.name),
+            FileInputStream(file),
+            file.length()
+        )
+    }
+
     private fun handleBotApi(session: IHTTPSession, uri: String): Response {
         val config = configProvider()
         if (config.botToken.isBlank()) {
@@ -187,6 +343,21 @@ class LocalBotServer(
         }
 
         val params = session.parameters
+        val request = BotApiRequest(params, files)
+
+        // Bot API stateful methods (getUpdates / webhook) live in the botapi package.
+        // Long polling can block for up to 50 seconds, which NanoHTTPD tolerates because
+        // every connection runs on its own thread.
+        val dispatched = try {
+            runBlocking { botApi.handle(method, request) }
+        } catch (e: Exception) {
+            BotRuntime.log("Bot API method $method failed: ${e.message}")
+            return errorFromException(e)
+        }
+        dispatched?.let { handled ->
+            return jsonResponse(Response.Status.OK, handled)
+        }
+
         return when (method) {
             "getMe" -> forwardGetMe(config)
             "sendMessage" -> handleSendMessage(config, params, files)
@@ -228,8 +399,15 @@ class LocalBotServer(
             val text = firstNonBlank(json?.optString("text"), param(params, "text"))
                 ?: throw IllegalArgumentException("text is required")
             val target = buildTarget(config, json, params)
-            val message = runTd { senderFor(config).sendText(text, target) }
-            jsonResponse(Response.Status.OK, mapMessage(message))
+            val message = runTd {
+                senderFor(config).sendText(
+                    text,
+                    target,
+                    replyMarkupOf(json, params),
+                    replyToMessageIdOf(json, params)
+                )
+            }
+            jsonResponse(Response.Status.OK, botMessageEnvelope(message))
         } catch (e: Exception) {
             errorFromException(e)
         }
@@ -286,8 +464,17 @@ class LocalBotServer(
                 entry.uploadFile()
             }
             val caption = firstNonBlank(json?.optString("caption"), param(params, "caption"))
-            val message = runTd { senderFor(config).sendSingle(kind, upload, caption, target) }
-            jsonResponse(Response.Status.OK, mapMessage(message))
+            val message = runTd {
+                senderFor(config).sendSingle(
+                    kind,
+                    upload,
+                    caption,
+                    target,
+                    replyMarkupOf(json, params),
+                    replyToMessageIdOf(json, params)
+                )
+            }
+            jsonResponse(Response.Status.OK, botMessageEnvelope(message))
         } catch (e: Exception) {
             errorFromException(e)
         } finally {
@@ -404,14 +591,14 @@ class LocalBotServer(
                 uploads.size == 1 -> {
                     val (file, kind) = uploads.first()
                     val message = runTd { senderFor(config).sendSingle(kind, file, caption, target) }
-                    jsonResponse(Response.Status.OK, mapMessage(message))
+                    jsonResponse(Response.Status.OK, botMessageEnvelope(message))
                 }
                 uploads.size in 2..10 -> {
                     val messages = runTd { senderFor(config).sendAlbum(uploads, caption, target) }
                     val result = JSONArray()
                     for (index in 0 until messages.length()) {
                         val message = messages.optJSONObject(index) ?: continue
-                        result.put(mapMessage(message))
+                        result.put(botMessage(message))
                     }
                     jsonResponse(
                         Response.Status.OK,
@@ -469,6 +656,35 @@ class LocalBotServer(
         }
 
         return target
+    }
+
+    private fun replyMarkupOf(
+        json: JSONObject?,
+        params: Map<String, List<String>>
+    ): JSONObject? {
+        val raw = firstNonBlank(
+            json?.opt("reply_markup")?.toString(),
+            param(params, "reply_markup")
+        ) ?: return null
+        return ReplyMarkupMapper.map(ReplyMarkupMapper.parse(raw))
+    }
+
+    private fun replyToMessageIdOf(
+        json: JSONObject?,
+        params: Map<String, List<String>>
+    ): Long? {
+        val direct = firstNonBlank(
+            json?.optString("reply_to_message_id"),
+            param(params, "reply_to_message_id")
+        )?.toLongOrNull()
+        if (direct != null && direct > 0L) return direct
+        return json?.optJSONObject("reply_parameters")
+            ?.optLong("message_id", 0L)
+            ?.takeIf { it > 0L }
+            ?: param(params, "reply_parameters")
+                ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                ?.optLong("message_id", 0L)
+                ?.takeIf { it > 0L }
     }
 
     private fun kindForAlbumType(type: String): MediaKind {
@@ -533,26 +749,23 @@ class LocalBotServer(
 
     private fun mapUser(user: JSONObject): JSONObject {
         val usernames = user.optJSONObject("usernames")
-        val activeUsername = usernames?.optJSONObject("active_username")
-            ?: usernames?.optJSONArray("active_usernames")?.optJSONObject(0)
+        val activeUsername = usernames?.optJSONObject("active_username")?.optString("username")
+            ?.takeIf { it.isNotBlank() }
+            ?: usernames?.optJSONArray("active_usernames")?.optString(0)?.takeIf { it.isNotBlank() }
+            ?: user.optString("username").takeIf { it.isNotBlank() }
         return JSONObject()
             .put("id", user.optLong("id"))
             .put("is_bot", true)
             .put("first_name", user.optString("first_name"))
-            .put("username", activeUsername?.optString("username").orEmpty())
+            .put("username", activeUsername.orEmpty())
     }
 
-    private fun mapMessage(message: JSONObject): JSONObject {
-        val content = message.optJSONObject("content")
-        val text = content?.optJSONObject("text")?.optString("text")
-            ?: content?.optJSONObject("caption")?.optString("text")
-        val result = JSONObject()
-            .put("message_id", message.optLong("id"))
-            .put("date", message.optInt("date"))
-            .put("chat", JSONObject().put("id", message.optLong("chat_id")))
-        if (!text.isNullOrBlank()) result.put("text", text)
-        return result
-    }
+    private fun botMessage(message: JSONObject): JSONObject =
+        runBlocking { botApi.mapMessage(message) }
+
+    private fun botMessageEnvelope(message: JSONObject): JSONObject = JSONObject()
+        .put("ok", true)
+        .put("result", botMessage(message))
 
     private fun constantTimeEquals(left: String, right: String): Boolean {
         if (left.length != right.length) return false
@@ -564,23 +777,35 @@ class LocalBotServer(
     }
 
     private fun statusFor(code: Int): Response.Status {
-        return when (code) {
-            401 -> Response.Status.UNAUTHORIZED
-            403 -> Response.Status.FORBIDDEN
-            404 -> Response.Status.NOT_FOUND
-            500, 501, 502, 503 -> Response.Status.INTERNAL_ERROR
-            else -> Response.Status.BAD_REQUEST
-        }
+        return Response.Status.lookup(code)
+            ?: if (code in 400..499) Response.Status.BAD_REQUEST else Response.Status.INTERNAL_ERROR
     }
 
     private fun errorFromException(e: Exception): Response {
         return when (e) {
-            is TdException -> errorResponse(statusFor(e.code), e.code, e.message ?: "TDLib error")
+            is BotApiException -> errorResponse(
+                statusFor(e.code),
+                e.code,
+                e.description,
+                e.parameters
+            )
+
+            is TdException -> {
+                val mapped = e.toBotApiException()
+                errorResponse(
+                    statusFor(mapped.code),
+                    mapped.code,
+                    mapped.description,
+                    mapped.parameters
+                )
+            }
+
             is IllegalArgumentException -> errorResponse(
                 Response.Status.BAD_REQUEST,
                 400,
                 e.message ?: "Bad request"
             )
+
             else -> errorResponse(
                 Response.Status.INTERNAL_ERROR,
                 500,
@@ -589,11 +814,17 @@ class LocalBotServer(
         }
     }
 
-    private fun errorResponse(status: Response.Status, code: Int, description: String): Response {
+    private fun errorResponse(
+        status: Response.Status,
+        code: Int,
+        description: String,
+        parameters: JSONObject? = null
+    ): Response {
         val body = JSONObject()
             .put("ok", false)
             .put("error_code", code)
             .put("description", description)
+        parameters?.let { body.put("parameters", it) }
         return jsonResponse(status, body)
     }
 

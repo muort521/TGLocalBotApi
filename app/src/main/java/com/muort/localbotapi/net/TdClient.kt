@@ -3,6 +3,7 @@ package com.muort.localbotapi.net
 import android.content.Context
 import android.os.Build
 import com.muort.localbotapi.BuildConfig
+import com.muort.localbotapi.botapi.BotApiInbox
 import com.muort.localbotapi.config.BotConfig
 import com.muort.localbotapi.config.ProxyMode
 import com.muort.localbotapi.core.BotRuntime
@@ -45,6 +46,7 @@ class TdClient(
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val messageWaiters = ConcurrentHashMap<Long, CompletableDeferred<Unit>>()
     private val completedMessages = ConcurrentHashMap.newKeySet<Long>()
+    private val completedMessageBodies = ConcurrentHashMap<Long, JSONObject>()
     private val failedMessages = ConcurrentHashMap<Long, TdException>()
     private val uploadProgress = ConcurrentHashMap<Int, Pair<Long, Long>>()
     private val ready = CompletableDeferred<Boolean>()
@@ -52,6 +54,8 @@ class TdClient(
     private val destroyed = AtomicBoolean(false)
     private val chatCache = ConcurrentHashMap<String, ChatTarget>()
     private val senderInfo = ConcurrentHashMap<String, SenderInfo>()
+    private val adminCache = ConcurrentHashMap<Long, Set<Long>>()
+    private val avatarRequested = ConcurrentHashMap.newKeySet<Int>()
     private val liveQueue = Channel<JSONObject>(Channel.UNLIMITED)
     private val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val receiveThread: Thread
@@ -79,8 +83,15 @@ class TdClient(
         liveScope.launch {
             for (message in liveQueue) {
                 val parsed = runCatching { toTelegramMessage(message) }.getOrNull() ?: continue
+                requestAvatarDownload(parsed)
+                val enriched = if (!parsed.isOutgoing && parsed.senderId != null && parsed.chatId != 0L) {
+                    val admins = chatAdminUserIds(parsed.chatId)
+                    if (parsed.senderId in admins) parsed.copy(senderIsAdmin = true) else parsed
+                } else {
+                    parsed
+                }
                 BotRuntime.liveMessages.tryEmit(
-                    LiveChatMessage(sessionKey = sessionKey.orEmpty(), message = parsed)
+                    LiveChatMessage(sessionKey = sessionKey.orEmpty(), message = enriched)
                 )
             }
         }
@@ -174,6 +185,9 @@ class TdClient(
     }
 
     private fun handleUpdate(json: JSONObject) {
+        if (config.botToken.isNotBlank() && BotApiInbox.isRelevant(json)) {
+            BotApiInbox.offer(context, config.botToken.trim(), this, json)
+        }
         when (json.optString("@type")) {
             "updateAuthorizationState" -> {
                 val state = json.optJSONObject("authorization_state")?.optString("@type").orEmpty()
@@ -186,14 +200,16 @@ class TdClient(
 
             "updateMessageSendSucceeded" -> {
                 val oldId = json.optLong("old_message_id", 0L)
+                val sent = json.optJSONObject("message")
                 if (oldId != 0L) {
+                    if (sent != null) completedMessageBodies[oldId] = sent
                     completedMessages.add(oldId)
                     messageWaiters.remove(oldId)?.complete(Unit)
                     failedMessages.remove(oldId)
                 }
                 // Bots don't receive updateNewMessage for their own outgoing
                 // messages, so feed the completed message into the live stream.
-                json.optJSONObject("message")?.let { liveQueue.trySend(it) }
+                sent?.let { liveQueue.trySend(it) }
             }
 
             "updateMessageSendFailed" -> {
@@ -211,20 +227,27 @@ class TdClient(
 
             "updateFile" -> {
                 val file = json.optJSONObject("file") ?: return
-                val remote = file.optJSONObject("remote") ?: return
                 val id = file.optInt("id", 0)
                 if (id == 0) return
-                val active = remote.optBoolean("is_uploading_active", false)
-                if (active) {
-                    val total = file.optLong("size", 0L)
-                        .takeIf { it > 0L }
-                        ?: file.optLong("expected_size", 0L)
-                    val uploaded = remote.optLong("uploaded_size", 0L)
-                    if (total > 0L) uploadProgress[id] = uploaded to total
-                } else {
-                    uploadProgress.remove(id)
+                val local = file.optJSONObject("local")
+                if (local != null && local.optBoolean("is_downloading_completed", false)) {
+                    val path = local.optString("path")
+                    if (path.isNotBlank()) BotRuntime.publishMediaPath("td:$id", path)
                 }
-                publishUploadProgress()
+                val remote = file.optJSONObject("remote")
+                if (remote != null) {
+                    val active = remote.optBoolean("is_uploading_active", false)
+                    if (active) {
+                        val total = file.optLong("size", 0L)
+                            .takeIf { it > 0L }
+                            ?: file.optLong("expected_size", 0L)
+                        val uploaded = remote.optLong("uploaded_size", 0L)
+                        if (total > 0L) uploadProgress[id] = uploaded to total
+                    } else {
+                        uploadProgress.remove(id)
+                    }
+                    publishUploadProgress()
+                }
             }
 
             "error" -> {
@@ -403,6 +426,31 @@ class TdClient(
     suspend fun resolveChat(raw: String): Long = resolveTarget(raw).id
 
     /**
+     * Resolves a Bot API `message_thread_id` into a TDLib MessageTopic for [chatId]:
+     * forum topics become messageTopicForum, everything else messageTopicThread.
+     */
+    suspend fun messageTopic(chatId: Long?, threadId: Long?): Any {
+        if (chatId == null || threadId == null || threadId <= 0L) return JSONObject.NULL
+        val target = try {
+            resolveTarget(chatId.toString())
+        } catch (_: Exception) {
+            return JSONObject.NULL
+        }
+        return topicId(threadId, target.isForum)
+    }
+
+    /**
+     * TDLib returns freshly forwarded/copied messages with a temporary local id; the final
+     * server message arrives via updateMessageSendSucceeded. Blocks until then.
+     */
+    suspend fun awaitSentMessage(message: JSONObject): JSONObject {
+        val tempId = message.optLong("id", 0L)
+        if (tempId == 0L) return message
+        awaitMessage(tempId)
+        return completedMessageBodies.remove(tempId) ?: message
+    }
+
+    /**
      * Reads real Telegram history for the requested chat/thread.
      *
      * Forum topics use getForumTopicHistory; comment threads use
@@ -540,7 +588,98 @@ class TdClient(
 
     private suspend fun toTelegramMessage(message: JSONObject): TelegramMessage {
         val sender = resolveSender(message)
-        return TelegramMessage.fromJson(message, sender.name, sender.username)
+        return TelegramMessage.fromJson(
+            message,
+            sender.name,
+            sender.username,
+            sender.avatarFileId,
+            sender.avatarPath
+        )
+    }
+
+    /** Public wrapper so the service can cache an edited message with its sender intact. */
+    suspend fun describeMessage(message: JSONObject): TelegramMessage = toTelegramMessage(message)
+
+    /**
+     * Ensures a TDLib file is on local disk. With [synchronous] = true TDLib blocks the
+     * request until the download finishes and returns the File object with local.path.
+     */
+    suspend fun downloadFile(
+        fileId: Int,
+        synchronous: Boolean = true,
+        timeoutMillis: Long = 600_000L
+    ): JSONObject {
+        val result = request(
+            JSONObject()
+                .put("@type", "downloadFile")
+                .put("file_id", fileId)
+                .put("priority", 32)
+                .put("offset", 0)
+                .put("limit", 0)
+                .put("synchronous", synchronous),
+            timeoutMillis
+        )
+        val local = result.optJSONObject("local")
+        val path = local?.optString("path").orEmpty()
+        if (local?.optBoolean("is_downloading_completed", false) == true && path.isNotBlank()) {
+            BotRuntime.publishMediaPath("td:$fileId", path)
+        }
+        return result
+    }
+
+    /** Starts a best-effort background download for a sender avatar (small file). */
+    private fun requestAvatarDownload(message: TelegramMessage) {
+        if (!message.senderAvatarPath.isNullOrBlank()) return
+        val fileId = message.senderAvatarFileKey
+            ?.removePrefix("td:")
+            ?.toIntOrNull()
+            ?: return
+        val key = "td:$fileId"
+        if (BotRuntime.mediaPaths.value.containsKey(key)) return
+        if (!avatarRequested.add(fileId)) return
+        liveScope.launch {
+            runCatching { downloadFile(fileId, synchronous = true, timeoutMillis = 30_000L) }
+                .onFailure {
+                    avatarRequested.remove(fileId)
+                    BotRuntime.log("Avatar download failed ($fileId): ${it.message}")
+                }
+        }
+    }
+
+    /** Edits the text of an existing message in place (TDLib message id, not Bot API id). */
+    suspend fun editMessageText(chatId: Long, messageId: Long, text: String): JSONObject {
+        val formatted = JSONObject()
+            .put("@type", "formattedText")
+            .put("text", text)
+            .put("entities", JSONArray())
+        val content = JSONObject()
+            .put("@type", "inputMessageText")
+            .put("text", formatted)
+            .put("link_preview_options", JSONObject.NULL)
+            .put("clear_draft", false)
+        return request(
+            JSONObject()
+                .put("@type", "editMessageText")
+                .put("chat_id", chatId)
+                .put("message_id", messageId)
+                .put("reply_markup", JSONObject.NULL)
+                .put("input_message_content", content),
+            60_000L
+        )
+    }
+
+    /** Deletes messages for everyone when [revoke] is true. */
+    suspend fun deleteMessages(chatId: Long, messageIds: List<Long>, revoke: Boolean = true) {
+        val ids = JSONArray()
+        messageIds.forEach { ids.put(it) }
+        request(
+            JSONObject()
+                .put("@type", "deleteMessages")
+                .put("chat_id", chatId)
+                .put("message_ids", ids)
+                .put("revoke", revoke),
+            60_000L
+        )
     }
 
     private suspend fun resolveSender(message: JSONObject): SenderInfo {
@@ -559,56 +698,153 @@ class TdClient(
         senderInfo[cacheKey]?.let { return it }
 
         val info = when (type) {
-            "messageSenderUser" -> {
-                val user = try {
-                    request(
-                        JSONObject()
-                            .put("@type", "getUser")
-                            .put("user_id", id),
-                        15_000L
-                    )
-                } catch (_: TdException) {
-                    null
-                }
-                val first = user?.optString("first_name").orEmpty().trim()
-                val last = user?.optString("last_name").orEmpty().trim()
-                val username = user?.optJSONObject("usernames")
-                    ?.optJSONArray("active_usernames")
-                    ?.optString(0)
-                    .orEmpty()
-                    .trim()
-                    .trimStart('@')
-                    .ifBlank { null }
-                val name = listOf(first, last).filter { it.isNotEmpty() }.joinToString(" ")
-                    .ifBlank { username.orEmpty() }
-                SenderInfo(name, username)
-            }
-
-            "messageSenderChat" -> {
-                val chat = try {
-                    request(
-                        JSONObject()
-                            .put("@type", "getChat")
-                            .put("chat_id", id),
-                        15_000L
-                    )
-                } catch (_: TdException) {
-                    null
-                }
-                val username = chat?.optString("username").orEmpty().trim()
-                    .trimStart('@').ifBlank { null }
-                val name = chat?.optString("title").orEmpty().trim()
-                    .ifBlank { username.orEmpty() }
-                SenderInfo(name, username)
-            }
-
+            "messageSenderUser" -> fetchUserSenderInfo(id)
+            "messageSenderChat" -> fetchChatSenderInfo(id)
             else -> SenderInfo("", null)
         }
         if (info.name.isNotBlank() || info.username != null) senderInfo[cacheKey] = info
         return info
     }
 
-    private data class SenderInfo(val name: String, val username: String?)
+    private suspend fun fetchUserSenderInfo(id: Long): SenderInfo {
+        val user = try {
+            request(
+                JSONObject()
+                    .put("@type", "getUser")
+                    .put("user_id", id),
+                15_000L
+            )
+        } catch (_: TdException) {
+            null
+        }
+        val first = user?.optString("first_name").orEmpty().trim()
+        val last = user?.optString("last_name").orEmpty().trim()
+        val username = user?.optJSONObject("usernames")
+            ?.optJSONArray("active_usernames")
+            ?.optString(0)
+            .orEmpty()
+            .trim()
+            .trimStart('@')
+            .ifBlank { null }
+        val name = listOf(first, last).filter { it.isNotEmpty() }.joinToString(" ")
+            .ifBlank { username.orEmpty() }
+        val (avatarId, avatarPath) = avatarFromFile(
+            user?.optJSONObject("profile_photo")?.optJSONObject("small")
+        )
+        return SenderInfo(name, username, avatarId, avatarPath)
+    }
+
+    private suspend fun fetchChatSenderInfo(id: Long): SenderInfo {
+        val chat = try {
+            request(
+                JSONObject()
+                    .put("@type", "getChat")
+                    .put("chat_id", id),
+                15_000L
+            )
+        } catch (_: TdException) {
+            null
+        }
+        val username = chat?.optString("username").orEmpty().trim()
+            .trimStart('@').ifBlank { null }
+        val name = chat?.optString("title").orEmpty().trim()
+            .ifBlank { username.orEmpty() }
+        val (avatarId, avatarPath) = avatarFromFile(
+            chat?.optJSONObject("photo")?.optJSONObject("small")
+        )
+        return SenderInfo(name, username, avatarId, avatarPath)
+    }
+
+    private fun avatarFromFile(file: JSONObject?): Pair<Int, String?> {
+        if (file == null) return 0 to null
+        val id = file.optInt("id", 0)
+        if (id <= 0) return 0 to null
+        val local = file.optJSONObject("local")
+        val path = if (local?.optBoolean("is_downloading_completed", false) == true) {
+            local.optString("path").takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        return id to path
+    }
+
+    /** Returns the currently authorized bot's own profile (name, username and avatar). */
+    suspend fun botProfile(): BotProfileInfo? {
+        val me = runCatching {
+            request(JSONObject().put("@type", "getMe"), 15_000L)
+        }.getOrNull() ?: return null
+        val id = me.optLong("id", 0L)
+        val first = me.optString("first_name").trim()
+        val last = me.optString("last_name").trim()
+        val username = me.optJSONObject("usernames")
+            ?.optJSONArray("active_usernames")
+            ?.optString(0)
+            .orEmpty()
+            .trim()
+            .trimStart('@')
+            .ifBlank { me.optString("username").trim().trimStart('@') }
+            .ifBlank { null }
+        val name = listOf(first, last).filter { it.isNotEmpty() }.joinToString(" ")
+            .ifBlank { username.orEmpty() }
+        val (avatarId, avatarPath) = avatarFromFile(
+            me.optJSONObject("profile_photo")?.optJSONObject("small")
+        )
+        val info = SenderInfo(name, username, avatarId, avatarPath)
+        if (id != 0L && (name.isNotBlank() || username != null)) {
+            senderInfo["messageSenderUser:$id"] = info
+        }
+        return BotProfileInfo(
+            id = id,
+            name = name,
+            username = username,
+            avatarFileKey = tdFileKey(avatarId),
+            avatarPath = avatarPath,
+            avatarFileId = avatarId
+        )
+    }
+
+    /** Returns the sender's avatar file key/path for a user id (cached across calls). */
+    suspend fun senderAvatar(userId: Long): SenderAvatar? {
+        val key = "messageSenderUser:$userId"
+        val info = senderInfo[key] ?: fetchUserSenderInfo(userId).also { fetched ->
+            if (fetched.name.isNotBlank() || fetched.username != null) senderInfo[key] = fetched
+        }
+        if (info.avatarFileId <= 0) return null
+        return SenderAvatar(tdFileKey(info.avatarFileId), info.avatarPath, info.avatarFileId)
+    }
+
+    /** Returns TDLib's local path for a file when it is already cached on disk. */
+    suspend fun cachedFilePath(fileId: Int): String? {
+        val file = runCatching {
+            request(
+                JSONObject()
+                    .put("@type", "getFile")
+                    .put("file_id", fileId),
+                10_000L
+            )
+        }.getOrNull() ?: return null
+        return avatarFromFile(file).second?.takeIf { File(it).isFile }
+    }
+
+    private fun tdFileKey(fileId: Int): String? = if (fileId > 0) "td:$fileId" else null
+
+    data class SenderAvatar(val fileKey: String?, val path: String?, val fileId: Int)
+
+    data class BotProfileInfo(
+        val id: Long,
+        val name: String,
+        val username: String?,
+        val avatarFileKey: String?,
+        val avatarPath: String?,
+        val avatarFileId: Int
+    )
+
+    private data class SenderInfo(
+        val name: String,
+        val username: String?,
+        val avatarFileId: Int = 0,
+        val avatarPath: String? = null
+    )
 
     private suspend fun resolveTarget(raw: String): ChatTarget {
         val trimmed = raw.trim()
@@ -710,25 +946,42 @@ class TdClient(
         threadId: Long?,
         content: JSONObject,
         disableNotification: Boolean,
-        protectContent: Boolean
+        protectContent: Boolean,
+        replyToMessageId: Long? = null,
+        replyMarkup: JSONObject? = null
     ): JSONObject {
         val target = resolveTarget(chatId)
+        val replyTo = if (replyToMessageId != null && replyToMessageId > 0L) {
+            JSONObject()
+                .put("@type", "inputMessageReplyToMessage")
+                // Bot API message ids are server ids; TDLib packs local bits below bit 20.
+                .put("message_id", replyToMessageId shl 20)
+                .put("quote", JSONObject.NULL)
+                .put("checklist_task_id", 0)
+                .put("poll_option_id", "")
+        } else {
+            JSONObject.NULL
+        }
         val request = JSONObject()
             .put("@type", "sendMessage")
             .put("chat_id", target.id)
             .put("topic_id", topicId(threadId, target.isForum))
-            .put("reply_to", JSONObject.NULL)
+            .put("reply_to", replyTo)
             .put("options", sendOptions(disableNotification, protectContent))
-            .put("reply_markup", JSONObject.NULL)
+            .put("reply_markup", replyMarkup ?: JSONObject.NULL)
             .put("input_message_content", content)
         val result = request(request, 600_000L)
-        awaitMessage(result.optLong("id", 0L))
+        val messageId = result.optLong("id", 0L)
+        awaitMessage(messageId)
+        // TDLib's sendMessage returns the local (yet-unsent) message with a temporary
+        // id; updateMessageSendSucceeded carries the final server message.
+        val finalMessage = completedMessageBodies.remove(messageId) ?: result
         BotRuntime.log(
             "TDLib sendMessage chat=${target.id} forum=${target.isForum} " +
-                "requestedTopic=${threadId ?: 0} id=${result.optLong("id", 0L)} " +
-                "resultTopic=${topicSummary(result)}"
+                "requestedTopic=${threadId ?: 0} id=${finalMessage.optLong("id", 0L)} " +
+                "resultTopic=${topicSummary(finalMessage)}"
         )
-        return result
+        return finalMessage
     }
 
     suspend fun sendAlbum(
@@ -750,10 +1003,13 @@ class TdClient(
             .put("options", sendOptions(disableNotification, protectContent))
             .put("input_message_contents", array)
         val result = request(request, 600_000L)
-        val messages = result.optJSONArray("messages") ?: JSONArray()
-        for (index in 0 until messages.length()) {
-            val message = messages.optJSONObject(index) ?: continue
-            awaitMessage(message.optLong("id", 0L))
+        val resultMessages = result.optJSONArray("messages") ?: JSONArray()
+        val messages = JSONArray()
+        for (index in 0 until resultMessages.length()) {
+            val message = resultMessages.optJSONObject(index) ?: continue
+            val oldId = message.optLong("id", 0L)
+            awaitMessage(oldId)
+            messages.put(completedMessageBodies.remove(oldId) ?: message)
         }
         BotRuntime.log(
             "TDLib sendAlbum chat=${target.id} forum=${target.isForum} " +
@@ -766,6 +1022,45 @@ class TdClient(
     }
 
     suspend fun getMe(): JSONObject = request(JSONObject().put("@type", "getMe"), 30_000L)
+
+    /** Returns the user ids of chat administrators; cached per chat for badge rendering. */
+    suspend fun chatAdminUserIds(chatId: Long, force: Boolean = false): Set<Long> {
+        if (chatId == 0L) return emptySet()
+        if (!force) adminCache[chatId]?.let { return it }
+        return try {
+            val result = request(
+                JSONObject()
+                    .put("@type", "getChatAdministrators")
+                    .put("chat_id", chatId),
+                15_000L
+            )
+            val admins = result.optJSONArray("administrators")
+            val ids = mutableSetOf<Long>()
+            if (admins != null) {
+                for (index in 0 until admins.length()) {
+                    val item = admins.optJSONObject(index) ?: continue
+                    val userId = item.optLong("user_id", 0L)
+                    if (userId != 0L) ids.add(userId)
+                }
+            }
+            adminCache[chatId] = ids
+            ids
+        } catch (e: Exception) {
+            BotRuntime.log("getChatAdministrators failed: ${e.message}")
+            emptySet()
+        }
+    }
+
+    /**
+     * Sends an arbitrary TDLib request. The Bot API layer uses this for everything that
+     * the send-oriented helpers above do not cover (`getChat`, `getUser`, `getMessage`,
+     * `editMessageText`, `deleteMessages`, ...).
+     */
+    suspend fun call(
+        type: String,
+        params: JSONObject = JSONObject(),
+        timeoutMillis: Long = 30_000L
+    ): JSONObject = request(JSONObject(params.toString()).put("@type", type), timeoutMillis)
 
     private fun topicId(threadId: Long?, isForum: Boolean): Any {
         if (threadId == null || threadId <= 0L) return JSONObject.NULL

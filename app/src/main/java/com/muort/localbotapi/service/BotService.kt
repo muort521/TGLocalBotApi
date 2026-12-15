@@ -1,10 +1,13 @@
 package com.muort.localbotapi.service
 
 import android.app.Service
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
+import android.provider.MediaStore
 import androidx.core.app.NotificationManagerCompat
 import com.muort.localbotapi.R
 import com.muort.localbotapi.config.ActiveSelection
@@ -17,6 +20,7 @@ import com.muort.localbotapi.core.NotificationHelper
 import com.muort.localbotapi.data.ChatHistorySnapshot
 import com.muort.localbotapi.data.ChatJournal
 import com.muort.localbotapi.data.MessageStore
+import com.muort.localbotapi.data.TelegramMessage
 import com.muort.localbotapi.net.BotApiHistory
 import com.muort.localbotapi.net.TdClient
 import com.muort.localbotapi.server.LocalBotServer
@@ -34,6 +38,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 
 class BotService : Service() {
 
@@ -46,6 +53,11 @@ class BotService : Service() {
         const val ACTION_LOAD_HISTORY = "com.muort.localbotapi.action.LOAD_HISTORY"
         const val ACTION_CLEAR_HISTORY = "com.muort.localbotapi.action.CLEAR_HISTORY"
         const val ACTION_HIDE_MESSAGES = "com.muort.localbotapi.action.HIDE_MESSAGES"
+        const val ACTION_EDIT_MESSAGE = "com.muort.localbotapi.action.EDIT_MESSAGE"
+        const val ACTION_DELETE_MESSAGE = "com.muort.localbotapi.action.DELETE_MESSAGE"
+        const val ACTION_DOWNLOAD_MEDIA = "com.muort.localbotapi.action.DOWNLOAD_MEDIA"
+        const val ACTION_LOAD_MEDIA = "com.muort.localbotapi.action.LOAD_MEDIA"
+        const val ACTION_PRESS_CALLBACK = "com.muort.localbotapi.action.PRESS_CALLBACK"
 
         const val EXTRA_CREDENTIAL_ID = "credential_id"
         const val EXTRA_BOT_ID = "bot_id"
@@ -53,6 +65,14 @@ class BotService : Service() {
         const val EXTRA_THREAD_ID = "thread_id"
         const val EXTRA_MESSAGE_IDS = "message_ids"
         const val EXTRA_SEND_REQUEST = "send_request"
+        const val EXTRA_NUMERIC_CHAT_ID = "numeric_chat_id"
+        const val EXTRA_MESSAGE_ID = "message_id"
+        const val EXTRA_MESSAGE_TEXT = "message_text"
+        const val EXTRA_FILE_KEY = "file_key"
+        const val EXTRA_FILE_NAME = "file_name"
+        const val EXTRA_MIME_TYPE = "mime_type"
+        const val EXTRA_MATCH_KEY = "match_key"
+        const val EXTRA_CALLBACK_DATA = "callback_data"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -127,6 +147,51 @@ class BotService : Service() {
                     getString(R.string.notification_text_idle)
                 )
                 scope.launch { hideMessagesInternal(intent) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_EDIT_MESSAGE -> {
+                ensureForeground(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_idle)
+                )
+                scope.launch { editMessageInternal(intent) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_DELETE_MESSAGE -> {
+                ensureForeground(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_idle)
+                )
+                scope.launch { deleteMessageInternal(intent) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_DOWNLOAD_MEDIA -> {
+                ensureForeground(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_idle)
+                )
+                scope.launch { downloadMediaInternal(intent) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_LOAD_MEDIA -> {
+                ensureForeground(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_idle)
+                )
+                scope.launch { loadMediaInternal(intent) }
+                return START_NOT_STICKY
+            }
+
+            ACTION_PRESS_CALLBACK -> {
+                ensureForeground(
+                    getString(R.string.notification_title_server),
+                    getString(R.string.notification_text_idle)
+                )
+                scope.launch { pressCallbackInternal(intent) }
                 return START_NOT_STICKY
             }
 
@@ -240,6 +305,7 @@ class BotService : Service() {
             return
         }
         BotRuntime.activeTarget.value = target
+        scope.launch { refreshBotProfile(client, target) }
 
         if (server != null && tdClient?.isReady == true && tdKey == target.sessionKey) {
             BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
@@ -271,6 +337,7 @@ class BotService : Service() {
                 sendWorkingDir = { sendNowBlocking() }
             )
             newServer.start(10000, false)
+            newServer.startWorker()
             server = newServer
             BotRuntime.serverRunning.value = true
             BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
@@ -359,6 +426,7 @@ class BotService : Service() {
         tdKey = target.sessionKey
         store.saveApp(nextApp)
         BotRuntime.activeTarget.value = target
+        scope.launch { refreshBotProfile(newClient, target) }
         BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
         BotRuntime.setStatus(getString(R.string.status_connected))
         updateNotification(
@@ -366,6 +434,38 @@ class BotService : Service() {
             getString(R.string.notification_text_running, config.portNumber)
         )
         BotRuntime.log("Active target switched to ${target.credential.label} / ${target.bot.label} / ${target.chat.label} / ${target.thread.label}")
+    }
+
+    /** Fetches the active bot's display name and avatar so the header and bubbles can render it. */
+    private suspend fun refreshBotProfile(client: TdClient, target: ResolvedTarget) {
+        val fallbackName = target.bot.label.ifBlank { target.bot.username.orEmpty() }
+        val fallback = BotRuntime.BotProfile(
+            name = fallbackName,
+            username = target.bot.username
+        )
+        val info = runCatching { client.botProfile() }.getOrNull()
+        if (info == null) {
+            val current = BotRuntime.botProfile.value
+            if (current.name.isBlank() && current.username == null) {
+                BotRuntime.botProfile.value = fallback
+            }
+            return
+        }
+        var path = info.avatarPath
+        if (info.avatarFileId > 0 && path.isNullOrBlank()) {
+            runCatching {
+                client.downloadFile(info.avatarFileId, synchronous = true, timeoutMillis = 30_000L)
+            }
+            path = info.avatarFileKey?.let { BotRuntime.mediaPaths.value[it] }
+                ?: runCatching { client.cachedFilePath(info.avatarFileId) }.getOrNull()
+        }
+        BotRuntime.botProfile.value = BotRuntime.BotProfile(
+            id = info.id,
+            name = info.name.ifBlank { fallbackName },
+            username = info.username ?: target.bot.username,
+            avatarFileKey = info.avatarFileKey,
+            avatarPath = path ?: info.avatarPath
+        )
     }
 
     private suspend fun ensureTdClientInternal(config: BotConfig, key: String): TdClient? {
@@ -445,6 +545,7 @@ class BotService : Service() {
 
     private suspend fun stopInternal() {
         try {
+            server?.stopWorker()
             server?.stop()
         } catch (_: Exception) {
         }
@@ -509,6 +610,328 @@ class BotService : Service() {
         loadHistoryInternal(intent)
     }
 
+    private suspend fun activeTdClient(): TdClient? {
+        tdClient?.takeIf { it.isReady }?.let { return it }
+        return serviceMutex.withLock {
+            tdClient?.takeIf { it.isReady } ?: run {
+                val app = store.loadApp()
+                val target = app.resolveTarget() ?: return@withLock null
+                ensureTdClientInternal(app.toRuntimeConfig(target), target.sessionKey)
+            }
+        }
+    }
+
+    private fun numericChatId(intent: Intent?, target: ResolvedTarget): Long {
+        val fromExtra = intent?.getLongExtra(EXTRA_NUMERIC_CHAT_ID, 0L) ?: 0L
+        if (fromExtra != 0L) return fromExtra
+        return target.chat.chatId.trim().toLongOrNull() ?: 0L
+    }
+
+    /** Replaces the text of an outgoing bot message in place (TDLib editMessageText). */
+    private suspend fun editMessageInternal(intent: Intent?) {
+        val selection = selectionFromIntent(intent)
+        val app = store.loadApp()
+        val target = app.resolveTarget()
+        if (target == null || !target.selectionMatches(selection)) {
+            BotRuntime.log("Edit message ignored: target changed")
+            return
+        }
+        val chatId = numericChatId(intent, target)
+        val messageId = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
+        val newText = intent?.getStringExtra(EXTRA_MESSAGE_TEXT).orEmpty().trim()
+        if (chatId == 0L || messageId == 0L) return
+        if (newText.isEmpty()) {
+            BotRuntime.notice(getString(R.string.chat_edit_empty))
+            return
+        }
+        try {
+            val client = activeTdClient()
+                ?: throw IllegalStateException(tdClient?.lastError() ?: "TDLib is not ready")
+            val edited = client.editMessageText(chatId, toTdMessageId(messageId), newText)
+            runCatching {
+                val described = client.describeMessage(edited).copy(
+                    chatId = chatId,
+                    threadId = target.thread.threadId?.takeIf { it > 1L }
+                )
+                messageStore.update(target.sessionKey, described)
+            }.onFailure { BotRuntime.log("Cache update after edit failed: ${it.message}") }
+            BotRuntime.log("Message edited: $messageId")
+            BotRuntime.notice(getString(R.string.chat_edit_done))
+            loadHistoryInternal(intent)
+        } catch (e: Exception) {
+            val reason = e.message ?: "Unknown error"
+            BotRuntime.log("Edit message failed: $reason")
+            BotRuntime.notice(getString(R.string.chat_edit_failed, reason))
+        }
+    }
+
+    /** Recalls (deletes for everyone) one message. */
+    private suspend fun deleteMessageInternal(intent: Intent?) {
+        val selection = selectionFromIntent(intent)
+        val app = store.loadApp()
+        val target = app.resolveTarget()
+        if (target == null || !target.selectionMatches(selection)) {
+            BotRuntime.log("Withdraw ignored: target changed")
+            return
+        }
+        val chatId = numericChatId(intent, target)
+        val messageId = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
+        val matchKey = intent?.getStringExtra(EXTRA_MATCH_KEY)
+        if (chatId == 0L || messageId == 0L) return
+        try {
+            val client = activeTdClient()
+                ?: throw IllegalStateException(tdClient?.lastError() ?: "TDLib is not ready")
+            client.deleteMessages(chatId, listOf(toTdMessageId(messageId)), revoke = true)
+            messageStore.hideMatching(
+                target.sessionKey,
+                chatId,
+                target.thread.threadId,
+                messageId,
+                matchKey
+            )
+            BotRuntime.log("Message withdrawn: $messageId")
+            BotRuntime.notice(getString(R.string.chat_withdraw_done))
+            loadHistoryInternal(intent)
+        } catch (e: Exception) {
+            val reason = e.message ?: "Unknown error"
+            BotRuntime.log("Withdraw failed: $reason")
+            BotRuntime.notice(getString(R.string.chat_withdraw_failed, reason))
+        }
+    }
+
+    /** Bot API / cached history uses the short server id; TDLib expects it shifted into the local id space. */
+    private fun toTdMessageId(raw: Long): Long =
+        if (raw in 1L until (1L shl 20)) raw shl 20 else raw
+
+    /** Turns a UI tap on an inline keyboard button into a Bot API callback_query update. */
+    private suspend fun pressCallbackInternal(intent: Intent?) {
+        val selection = selectionFromIntent(intent)
+        val app = store.loadApp()
+        val target = app.resolveTarget()
+        if (target == null || !target.selectionMatches(selection)) {
+            BotRuntime.log("Callback ignored: target changed")
+            return
+        }
+        val config = app.toRuntimeConfig(target)
+        val token = config.botToken.trim()
+        if (token.isBlank()) return
+        val chatId = numericChatId(intent, target)
+        val rawMessageId = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
+        val data = intent?.getStringExtra(EXTRA_CALLBACK_DATA).orEmpty()
+        val messageText = intent?.getStringExtra(EXTRA_MESSAGE_TEXT).orEmpty()
+        val cloudMessageId = if (rawMessageId >= (1L shl 20)) rawMessageId ushr 20 else rawMessageId
+        val me = runCatching { activeTdClient()?.getMe() }.getOrNull()
+        val from = JSONObject().apply {
+            put("id", me?.optLong("id", 0L)?.takeIf { it != 0L } ?: 0L)
+            put("is_bot", true)
+            put("first_name", me?.optString("first_name").orEmpty().ifBlank { "Bot" })
+            me?.optString("username").orEmpty().takeIf { it.isNotBlank() }?.let { put("username", it) }
+        }
+        val message = JSONObject()
+            .put("message_id", cloudMessageId)
+            .put("date", System.currentTimeMillis() / 1000L)
+            .put("chat", JSONObject().put("id", chatId).put("type", if (chatId < 0) "supergroup" else "private"))
+            .put("from", from)
+            .put("text", messageText)
+        val callbackQuery = JSONObject()
+            .put(
+                "id",
+                (System.currentTimeMillis() * 1000L + (0..999).random()).toString()
+            )
+            .put("from", from)
+            .put("message", message)
+            .put("chat_instance", chatId.toString())
+            .put("data", data)
+        val payload = JSONObject().put("callback_query", callbackQuery)
+        com.muort.localbotapi.botapi.UpdateQueue.get(this).append(token, payload)
+        BotRuntime.log("Callback query queued: message=$cloudMessageId data=$data")
+        BotRuntime.notice(getString(R.string.chat_callback_sent))
+    }
+
+    /** Resolves any file key ("td:<id>" or "tg:<file_id>") into a local file path. */
+    private suspend fun fetchFileToLocal(fileKey: String, timeoutMillis: Long = 600_000L): String {
+        return when {
+            fileKey.startsWith("td:") -> {
+                val fileId = fileKey.removePrefix("td:").toIntOrNull()
+                    ?: throw IllegalStateException("Invalid TDLib file id")
+                val client = activeTdClient()
+                    ?: throw IllegalStateException(tdClient?.lastError() ?: "TDLib is not ready")
+                val result = client.downloadFile(fileId, synchronous = true, timeoutMillis = timeoutMillis)
+                val local = result.optJSONObject("local")
+                val path = local?.optString("path").orEmpty()
+                    .ifBlank { BotRuntime.mediaPaths.value[fileKey].orEmpty() }
+                if (path.isBlank() || local?.optBoolean("is_downloading_completed", false) != true) {
+                    throw IllegalStateException("download did not complete")
+                }
+                BotRuntime.publishMediaPath(fileKey, path)
+                path
+            }
+
+            fileKey.startsWith("tg:") -> downloadCloudFile(fileKey.removePrefix("tg:"))
+
+            else -> throw IllegalStateException("Unknown file key")
+        }
+    }
+
+    /** Downloads a cloud Bot API file (getFile + /file/bot<token>/<path>), limited to 20 MB by Telegram. */
+    private fun downloadCloudFile(fileId: String): String {
+        val config = store.load()
+        val token = config.botToken.trim()
+        if (token.isBlank()) throw IllegalStateException("Bot token is missing")
+        val getFileUrl = URL(
+            "https://api.telegram.org/bot$token/getFile?file_id=" +
+                URLEncoder.encode(fileId, "UTF-8")
+        )
+        val metaConnection = (getFileUrl.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 20_000
+            readTimeout = 30_000
+            setRequestProperty("Accept", "application/json")
+        }
+        val metaBody = try {
+            val code = metaConnection.responseCode
+            (if (code in 200..299) metaConnection.inputStream else metaConnection.errorStream)
+                ?.bufferedReader()
+                ?.use { it.readText() }
+                .orEmpty()
+        } finally {
+            metaConnection.disconnect()
+        }
+        val meta = runCatching { JSONObject(metaBody) }.getOrNull()
+            ?: throw IllegalStateException("getFile returned an invalid response")
+        if (!meta.optBoolean("ok", false)) {
+            val description = meta.optString("description").ifBlank { "getFile failed" }
+            throw IllegalStateException(description)
+        }
+        val filePath = meta.optJSONObject("result")?.optString("file_path").orEmpty()
+        if (filePath.isBlank()) throw IllegalStateException("getFile returned no file_path")
+        val fileUrl = URL("https://api.telegram.org/file/bot$token/$filePath")
+        val connection = (fileUrl.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 20_000
+            readTimeout = 120_000
+        }
+        val destDir = File(filesDir, "media_cache").apply { mkdirs() }
+        val suffix = filePath.substringAfterLast('/').take(80).ifBlank { "file" }
+        val dest = File(destDir, "${fileId.hashCode().toUInt().toString(16)}_$suffix")
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException("File download failed with HTTP $code")
+            }
+            connection.inputStream.use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+            }
+        } finally {
+            connection.disconnect()
+        }
+        BotRuntime.publishMediaPath("tg:$fileId", dest.absolutePath)
+        return dest.absolutePath
+    }
+
+    /** Downloads a full media file and copies it to the public Downloads folder. */
+    private suspend fun downloadMediaInternal(intent: Intent?) {
+        val fileKey = intent?.getStringExtra(EXTRA_FILE_KEY).orEmpty()
+        if (fileKey.isBlank()) {
+            BotRuntime.notice(getString(R.string.chat_download_unavailable))
+            return
+        }
+        val requestedName = intent?.getStringExtra(EXTRA_FILE_NAME).orEmpty().trim()
+        val mime = intent?.getStringExtra(EXTRA_MIME_TYPE)?.trim().orEmpty()
+        try {
+            val startLabel = requestedName.ifBlank { "file" }
+            BotRuntime.notice(getString(R.string.chat_download_started, startLabel))
+            val path = fetchFileToLocal(fileKey, 600_000L)
+            val source = File(path)
+            if (!source.isFile) throw IllegalStateException("downloaded file is missing")
+            val fileName = requestedName.ifBlank { source.name }
+            val savedTo = saveToDownloads(source, fileName, mime.ifBlank { null })
+            BotRuntime.log("Media saved: $fileKey -> $savedTo")
+            BotRuntime.notice(getString(R.string.chat_download_done, savedTo))
+        } catch (e: Exception) {
+            val reason = e.message ?: "Unknown error"
+            BotRuntime.log("Media download failed: $reason")
+            BotRuntime.notice(getString(R.string.chat_download_failed, reason))
+        }
+    }
+
+    /**
+     * Loads one media file into the app's internal cache on demand (no copy to Downloads).
+     * The chat timeline observes [BotRuntime.mediaPaths] and renders/plays it when ready.
+     */
+    private suspend fun loadMediaInternal(intent: Intent?) {
+        val fileKey = intent?.getStringExtra(EXTRA_FILE_KEY).orEmpty()
+        if (fileKey.isBlank()) return
+        if (BotRuntime.mediaPaths.value.containsKey(fileKey)) return
+        try {
+            fetchFileToLocal(fileKey, 300_000L)
+            BotRuntime.log("Media loaded: $fileKey")
+        } catch (e: Exception) {
+            val reason = e.message ?: "Unknown error"
+            BotRuntime.log("Media load failed ($fileKey): $reason")
+            BotRuntime.publishMediaFailed(fileKey)
+            BotRuntime.notice(getString(R.string.chat_download_failed, reason))
+        }
+    }
+
+    private fun saveToDownloads(source: File, displayName: String, mime: String?): String {
+        val safeName = displayName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .ifBlank { source.name }
+        val resolvedMime = mime ?: guessMime(safeName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/LocalBotApi"
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore insert failed")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                } ?: throw IllegalStateException("Cannot open Downloads output stream")
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
+            return "${Environment.DIRECTORY_DOWNLOADS}/LocalBotApi/$safeName"
+        }
+        @Suppress("DEPRECATION")
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "LocalBotApi"
+        ).apply { mkdirs() }
+        val dest = File(dir, safeName)
+        source.copyTo(dest, overwrite = true)
+        return dest.absolutePath
+    }
+
+    private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "mp4" -> "video/mp4"
+        "webm" -> "video/webm"
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "ogg" -> "audio/ogg"
+        "pdf" -> "application/pdf"
+        "apk" -> "application/vnd.android.package-archive"
+        "zip" -> "application/zip"
+        "txt" -> "text/plain"
+        else -> "application/octet-stream"
+    }
+
     private fun selectionFromIntent(intent: Intent?): ActiveSelection = ActiveSelection(
         credentialId = intent?.getStringExtra(EXTRA_CREDENTIAL_ID)?.takeIf { it.isNotBlank() },
         botId = intent?.getStringExtra(EXTRA_BOT_ID)?.takeIf { it.isNotBlank() },
@@ -553,11 +976,37 @@ class BotService : Service() {
                 threadId = target.thread.threadId,
                 limit = 60
             )
+            val adminIds = runCatching { client.chatAdminUserIds(loaded.chatId) }
+                .getOrElse { emptySet() }
+            val avatarCache = HashMap<Long, TdClient.SenderAvatar?>()
+            suspend fun enrich(message: TelegramMessage): TelegramMessage {
+                var out = message
+                val admin = out.senderIsAdmin ||
+                    (out.senderId != null && out.senderId in adminIds)
+                if (admin != out.senderIsAdmin) out = out.copy(senderIsAdmin = admin)
+                val sid = out.senderId
+                if (!out.isOutgoing && !out.isService && sid != null && sid > 0L &&
+                    (out.senderKind == null || out.senderKind == "messageSenderUser") &&
+                    (out.senderAvatarFileKey.isNullOrBlank() || out.senderAvatarPath.isNullOrBlank())
+                ) {
+                    if (!avatarCache.containsKey(sid)) {
+                        avatarCache[sid] = runCatching { client.senderAvatar(sid) }.getOrNull()
+                    }
+                    val avatar = avatarCache[sid]
+                    if (avatar != null && !avatar.fileKey.isNullOrBlank()) {
+                        out = out.copy(
+                            senderAvatarFileKey = out.senderAvatarFileKey ?: avatar.fileKey,
+                            senderAvatarPath = out.senderAvatarPath ?: avatar.path
+                        )
+                    }
+                }
+                return out
+            }
             val stored = messageStore.load(
                 target.sessionKey,
                 loaded.chatId,
                 target.thread.threadId
-            )
+            ).map { enrich(it) }
             val recent = runCatching {
                 BotApiHistory.fetchRecent(
                     token = config.botToken,
@@ -567,7 +1016,7 @@ class BotService : Service() {
             }.getOrElse { error ->
                 BotRuntime.log("Bot API history unavailable: ${error.message}")
                 emptyList()
-            }
+            }.map { enrich(it) }
             val visibleRecent = messageStore.visible(
                 target.sessionKey,
                 loaded.chatId,
@@ -578,18 +1027,29 @@ class BotService : Service() {
                 target.sessionKey,
                 loaded.chatId,
                 target.thread.threadId,
-                loaded.messages
+                loaded.messages.map { enrich(it) }
             )
-            val rawCount = (stored + visibleRecent + visibleLoaded).size
-            val merged = (stored + visibleRecent + visibleLoaded)
+            // An in-place edit changes the text, so the stale Bot API update for the
+            // same post no longer collapses by dedupeKey; drop it explicitly.
+            val editedKeys = visibleLoaded
+                .asSequence()
+                .filter { it.isEdited }
+                .map { it.editMatchKey }
+                .toSet()
+            val visibleRecentFiltered = visibleRecent.filterNot { it.editMatchKey in editedKeys }
+            val rawCount = (stored + visibleRecentFiltered + visibleLoaded).size
+            // Prefer the TDLib copy (it carries media file ids / local paths) over the
+            // older JSONL cache entry for the same post.
+            val merged = (visibleLoaded + visibleRecentFiltered + stored)
                 .distinctBy { it.dedupeKey }
                 .sortedWith(compareBy({ it.date }, { it.id }))
+            seedCachedMedia(client, merged)
             // Persist imported updates too, otherwise the visible history
             // disappears once getUpdates no longer returns the same window.
             // Deduplicate by content identity because Bot API and TDLib can
             // expose the same channel post with different transport ids.
             val knownKeys = stored.map { it.dedupeKey }.toMutableSet()
-            (visibleLoaded + visibleRecent)
+            (visibleLoaded + visibleRecentFiltered)
                 .distinctBy { it.dedupeKey }
                 .forEach { message ->
                     if (knownKeys.add(message.dedupeKey)) {
@@ -611,7 +1071,7 @@ class BotService : Service() {
             )
             BotRuntime.log(
                 "History ready: ${merged.size} messages " +
-                    "(TDLib ${visibleLoaded.size}, cache ${stored.size}, Bot API ${visibleRecent.size}, " +
+                    "(TDLib ${visibleLoaded.size}, cache ${stored.size}, Bot API ${visibleRecentFiltered.size}, " +
                     "duplicates collapsed ${rawCount - merged.size})"
             )
         } catch (e: Exception) {
@@ -625,6 +1085,66 @@ class BotService : Service() {
                     error = message
                 )
             )
+        }
+    }
+
+    /**
+     * Restores media/avatar paths that already exist on disk so cached files render
+     * immediately after a restart instead of falling back to "tap to load".
+     */
+    private suspend fun seedCachedMedia(client: TdClient, messages: List<TelegramMessage>) {
+        val cacheDir = File(filesDir, "media_cache")
+        val cacheFiles = cacheDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val persisted = HashMap<String, String>()
+        fun remember(key: String?, path: String?) {
+            val k = key?.takeIf { it.isNotBlank() } ?: return
+            val p = path?.takeIf { it.isNotBlank() } ?: return
+            if (File(p).isFile) persisted.putIfAbsent(k, p)
+        }
+        messages.forEach { message ->
+            remember(message.previewFileKey, message.previewPath)
+            remember(message.mediaFileKey, message.mediaPath)
+            remember(message.senderAvatarFileKey, message.senderAvatarPath)
+        }
+        persisted.forEach { (key, path) -> BotRuntime.publishMediaPath(key, path) }
+
+        val keys = LinkedHashSet<String>()
+        val avatarKeys = HashSet<String>()
+        messages.forEach { message ->
+            message.previewFileKey?.takeIf { it.isNotBlank() }?.let(keys::add)
+            message.mediaFileKey?.takeIf { it.isNotBlank() }?.let(keys::add)
+            message.senderAvatarFileKey?.takeIf { it.isNotBlank() }?.let {
+                keys.add(it)
+                avatarKeys.add(it)
+            }
+        }
+        val avatarDownloads = LinkedHashSet<Int>()
+        for (key in keys) {
+            if (BotRuntime.mediaPaths.value.containsKey(key)) continue
+            when {
+                key.startsWith("tg:") -> {
+                    val fileId = key.removePrefix("tg:")
+                    val prefix = fileId.hashCode().toUInt().toString(16) + "_"
+                    val cached = cacheFiles.firstOrNull { it.name.startsWith(prefix) }
+                    if (cached != null) BotRuntime.publishMediaPath(key, cached.absolutePath)
+                }
+                key.startsWith("td:") -> {
+                    val fileId = key.removePrefix("td:").toIntOrNull() ?: continue
+                    val path = runCatching { client.cachedFilePath(fileId) }.getOrNull()
+                    if (!path.isNullOrBlank()) {
+                        BotRuntime.publishMediaPath(key, path)
+                        BotRuntime.log("Cached media restored: $key")
+                    } else if (key in avatarKeys) {
+                        avatarDownloads.add(fileId)
+                    }
+                }
+            }
+        }
+        avatarDownloads.forEach { fileId ->
+            scope.launch {
+                runCatching { client.downloadFile(fileId, synchronous = true, timeoutMillis = 30_000L) }
+                    .onFailure { BotRuntime.log("Avatar download failed ($fileId): ${it.message}") }
+            }
         }
     }
 

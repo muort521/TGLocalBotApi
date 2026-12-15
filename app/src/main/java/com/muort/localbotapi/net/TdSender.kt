@@ -25,7 +25,12 @@ class TdSender(
     private val externalRoot: File
         get() = (context.getExternalFilesDir(null) ?: context.cacheDir)
 
-    suspend fun sendText(text: String, target: SendTarget): JSONObject {
+    suspend fun sendText(
+        text: String,
+        target: SendTarget,
+        replyMarkup: JSONObject? = null,
+        replyToMessageId: Long? = null
+    ): JSONObject {
         val clipped = clamp(text, 4096)
         val formatted = td.parseFormattedText(clipped, target.parseMode)
         val content = JSONObject()
@@ -38,7 +43,9 @@ class TdSender(
             target.threadId,
             content,
             target.disableNotification,
-            target.protectContent
+            target.protectContent,
+            replyToMessageId,
+            replyMarkup
         )
     }
 
@@ -46,7 +53,9 @@ class TdSender(
         kind: MediaKind,
         upload: UploadFile,
         caption: String?,
-        target: SendTarget
+        target: SendTarget,
+        replyMarkup: JSONObject? = null,
+        replyToMessageId: Long? = null
     ): JSONObject = withContext(Dispatchers.IO) {
         val staged = stage(upload)
         try {
@@ -62,7 +71,9 @@ class TdSender(
                 target.threadId,
                 content,
                 target.disableNotification,
-                target.protectContent
+                target.protectContent,
+                replyToMessageId,
+                replyMarkup
             )
         } finally {
             cleanup(staged)

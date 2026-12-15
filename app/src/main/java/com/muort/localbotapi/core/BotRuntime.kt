@@ -16,6 +16,14 @@ object BotRuntime {
 
     enum class ServiceState { STOPPED, CONNECTING, RUNNING, ERROR }
 
+    data class BotProfile(
+        val id: Long = 0L,
+        val name: String = "",
+        val username: String? = null,
+        val avatarFileKey: String? = null,
+        val avatarPath: String? = null
+    )
+
     val serverRunning = MutableStateFlow(false)
     val serviceActive = MutableStateFlow(false)
     val serviceState = MutableStateFlow(ServiceState.STOPPED)
@@ -24,6 +32,7 @@ object BotRuntime {
     val statusText = MutableStateFlow("")
     val logs = MutableStateFlow<List<String>>(emptyList())
     val activeTarget = MutableStateFlow<ResolvedTarget?>(null)
+    val botProfile = MutableStateFlow(BotProfile())
 
     /** Live Telegram messages emitted by the active TDLib session. */
     val liveMessages = MutableSharedFlow<LiveChatMessage>(
@@ -37,9 +46,40 @@ object BotRuntime {
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
+    /** File key ("td:<id>" / "tg:<file_id>") -> local path once a download completed. */
+    val mediaPaths = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** File keys whose on-demand load failed (cleared on the next successful load). */
+    val mediaFailed = MutableStateFlow<Set<String>>(emptySet())
+
+    /** Short user-facing notices (download finished, edit/delete errors, ...). */
+    val notices = MutableSharedFlow<String>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    fun publishMediaPath(fileKey: String, path: String) {
+        if (fileKey.isBlank() || path.isBlank()) return
+        mediaPaths.update { current ->
+            if (current[fileKey] == path) current else current + (fileKey to path)
+        }
+        mediaFailed.update { it - fileKey }
+    }
+
+    fun publishMediaFailed(fileKey: String) {
+        if (fileKey.isBlank()) return
+        mediaFailed.update { it + fileKey }
+    }
+
+    fun notice(message: String) {
+        if (message.isNotBlank()) notices.tryEmit(message)
+    }
+
     fun log(message: String) {
         val stamp = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         logs.update { current -> (current + "[$stamp] $message").takeLast(MAX_LOGS) }
+        // Also mirror to logcat so adb-based debugging on a real device can see it.
+        runCatching { android.util.Log.i("LocalBotApi", message) }
     }
 
     fun clearLogs() {
