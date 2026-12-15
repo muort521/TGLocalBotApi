@@ -72,11 +72,11 @@ Actions → `release` → Run workflow。`td_tag` 留空即自动取 [muort521/a
 ## TDLib 来源
 
 <!-- TD-SOURCE:START -->
-当前 TDLib 版本：**1.8.65**，来自 [muort521/android-libtdjson](https://github.com/muort521/android-libtdjson) 对应 Release 的 `jniLibs.tar.gz`。
+当前 TDLib 版本：**1.8.72**，来自 [muort521/android-libtdjson](https://github.com/muort521/android-libtdjson) 对应 Release 的 `jniLibs.tar.gz`。
 
 - 文件：`app/src/main/jniLibs/arm64-v8a/libtdjson.so`
-- 大小：31,947,984 bytes
-- SHA-256：`1DDFD787422D81247A1E64160F92DBE8C8CD62B67822E620162E54CE114B9EB9`
+- 大小：29,125,744 bytes
+- SHA-256：`31a9d479f971e731d72127ed6dac69dc2f62928a53524a5b76609291ffcb08c2`
 <!-- TD-SOURCE:END -->
 
 ## 限制
