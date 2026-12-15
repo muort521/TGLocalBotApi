@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.Composable
@@ -16,55 +17,63 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import java.net.Inet4Address
 
-object NetworkAddresses {
-    fun wifiIpv4(context: Context): String? {
-        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        val wifi = manager.allNetworks.firstOrNull { network ->
-            val capabilities = manager.getNetworkCapabilities(network)
-            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN).not()
-        } ?: return null
-        val link = manager.getLinkProperties(wifi) ?: return null
-        return ipv4From(link)
-    }
+private fun ipv4From(link: LinkProperties): String? =
+    link.linkAddresses
+        .map { it.address }
+        .filterIsInstance<Inet4Address>()
+        .firstOrNull { !it.isLoopbackAddress }
+        ?.hostAddress
 
-    private fun ipv4From(link: LinkProperties): String? {
-        return link.linkAddresses
-            .map { it.address }
-            .filterIsInstance<Inet4Address>()
-            .firstOrNull { !it.isLoopbackAddress }
-            ?.hostAddress
-    }
-}
-
+/**
+ * 跟踪 Wi-Fi 的 IPv4 地址。
+ *
+ * 不再用 `ConnectivityManager.allNetworks`（API 31 起废弃），改成按
+ * `TRANSPORT_WIFI` 注册 NetworkCallback，从 `onLinkPropertiesChanged` 里取地址；
+ * 多条 Wi-Fi（比如热点并存）时取第一条有 IPv4 的。
+ */
 @Composable
 fun rememberWifiIpv4(): String? {
     val context = LocalContext.current
-    var address by remember { mutableStateOf(NetworkAddresses.wifiIpv4(context)) }
+    var address by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(context) {
         val manager = context.getSystemService(ConnectivityManager::class.java)
         val main = Handler(Looper.getMainLooper())
-        val refresh = Runnable { address = NetworkAddresses.wifiIpv4(context) }
+        val addresses = LinkedHashMap<Network, String?>()
+
+        fun publish() {
+            address = addresses.values.firstOrNull { !it.isNullOrEmpty() }
+        }
+
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                main.post(refresh)
+                main.post { publish() }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val ip = ipv4From(linkProperties)
+                main.post {
+                    addresses[network] = ip
+                    publish()
+                }
             }
 
             override fun onLost(network: Network) {
-                main.post(refresh)
-            }
-
-            override fun onCapabilitiesChanged(
-                network: Network,
-                networkCapabilities: NetworkCapabilities
-            ) {
-                main.post(refresh)
+                main.post {
+                    addresses.remove(network)
+                    publish()
+                }
             }
         }
+
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+
         val registered = runCatching {
-            manager?.registerDefaultNetworkCallback(callback)
+            manager?.registerNetworkCallback(request, callback)
         }.isSuccess
+
         onDispose {
             if (registered) {
                 runCatching { manager?.unregisterNetworkCallback(callback) }
