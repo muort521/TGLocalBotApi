@@ -137,6 +137,8 @@ jobs:
           fi
           sha=$(git rev-parse --short=7 HEAD)
           echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          # target_commitish 只认完整 SHA 或分支名，用短 SHA 会被 GitHub 拒绝（422）
+          echo "sha_full=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
           echo "本次构建版本号（提交）：$sha"
 
       - name: Skip if this commit is already released
@@ -225,7 +227,7 @@ jobs:
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ steps.commit.outputs.sha }}
-          commit: ${{ steps.commit.outputs.sha }}
+          commit: ${{ steps.commit.outputs.sha_full }}
           name: Local Bot API ${{ steps.commit.outputs.sha }} (TDLib ${{ steps.td.outputs.version }})
           body: |
             TDLib v${{ steps.td.outputs.version }} · 提交 ${{ steps.commit.outputs.sha }}
