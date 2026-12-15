@@ -14,6 +14,36 @@ val keystoreProperties = Properties().apply {
     }
 }
 
+// 调 git 取版本信息；本地和 CI 都能用，取不到再回退
+fun gitOutput(vararg args: String): String? = try {
+    val process = ProcessBuilder(listOf("git") + args)
+        .directory(rootDir)
+        .redirectErrorStream(true)
+        .start()
+    val out = process.inputStream.bufferedReader().readText().trim()
+    if (process.waitFor() == 0 && out.isNotEmpty()) out else null
+} catch (_: Exception) {
+    null
+}
+
+// TDLib 版本不写死：由 tdlib-version.txt 提供，CI 同步 so 时一起更新
+val tdlibVersion: String = rootProject.file("tdlib-version.txt")
+    .takeIf { it.exists() }
+    ?.readText()?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: "unknown"
+
+// 版本号用提交号（如 8987dee）；CI 通过 -PappVersion 显式传入，本地自动取 HEAD
+val appVersionName: String = (findProperty("appVersion") as String?)
+    ?.trim()?.takeIf { it.isNotEmpty() }
+    ?: gitOutput("rev-parse", "--short=7", "HEAD")
+    ?: "dev"
+
+// versionCode 用提交数，保证每次构建单调递增
+val appVersionCode: Int = (findProperty("appVersionCode") as String?)?.toIntOrNull()
+    ?: gitOutput("rev-list", "--count", "HEAD")?.toIntOrNull()
+    ?: 1
+
 android {
     namespace = "com.muort.localbotapi"
     compileSdk = 37
@@ -23,8 +53,9 @@ android {
         applicationId = "com.muort.localbotapi"
         minSdk = 26
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+        buildConfigField("String", "TD_VERSION", "\"$tdlibVersion\"")
 
         ndk {
             abiFilters += "arm64-v8a"

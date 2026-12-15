@@ -1,0 +1,213 @@
+name: release
+
+# 手动运行：拉取 android-libtdjson 最新的 libtdjson.so 入库，用提交号当版本号构建签名包并发 Release。
+# 本地构建不需要这个工作流：Gradle 自己会读 tdlib-version.txt 和 git 提交号。
+on:
+  workflow_dispatch:
+    inputs:
+      td_tag:
+        description: 'TDLib 标签，留空则取 muort521/android-libtdjson 的最新 Release（如 v1.8.72）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve TDLib version
+        id: td
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.td_tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag=$(curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/muort521/android-libtdjson/releases/latest" | jq -r .tag_name)
+          fi
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "::error::没取到 android-libtdjson 的 Release 标签"
+            exit 1
+          fi
+          ver="${tag#v}"
+          ver="${ver#V}"
+          echo "tag=v$ver" >>"$GITHUB_OUTPUT"
+          echo "version=$ver" >>"$GITHUB_OUTPUT"
+          echo "TDLib: v$ver"
+
+      - name: Sync libtdjson.so
+        env:
+          TD_TAG: ${{ steps.td.outputs.tag }}
+          TD_VERSION: ${{ steps.td.outputs.version }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/muort521/android-libtdjson/releases/download/${TD_TAG}/jniLibs.tar.gz"
+          curl -fsSL "$url" -o /tmp/jniLibs.tar.gz
+          rm -rf /tmp/tdlib && mkdir -p /tmp/tdlib
+          tar -xzf /tmp/jniLibs.tar.gz -C /tmp/tdlib
+          src=/tmp/tdlib/jniLibs/arm64-v8a/libtdjson.so
+          test -s "$src" || { echo "::error::压缩包里没有 arm64-v8a/libtdjson.so"; exit 1; }
+          ls -l "$src"
+          sha256sum "$src"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp -f "$src" app/src/main/jniLibs/arm64-v8a/libtdjson.so
+          printf '%s\n' "$TD_VERSION" > tdlib-version.txt
+
+      - name: Update README TDLib section
+        env:
+          TD_VERSION: ${{ steps.td.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re
+
+          so = pathlib.Path("app/src/main/jniLibs/arm64-v8a/libtdjson.so")
+          data = so.read_bytes()
+          version = os.environ["TD_VERSION"]
+          block = "\n".join([
+              f"当前 TDLib 版本：**{version}**，来自 [muort521/android-libtdjson]"
+              f"(https://github.com/muort521/android-libtdjson) 对应 Release 的 `jniLibs.tar.gz`。",
+              "",
+              f"- 文件：`app/src/main/jniLibs/arm64-v8a/libtdjson.so`",
+              f"- 大小：{len(data):,} bytes",
+              f"- SHA-256：`{hashlib.sha256(data).hexdigest()}`",
+          ])
+          readme = pathlib.Path("README.md")
+          text = readme.read_text(encoding="utf-8")
+          new = re.sub(
+              r"<!-- TD-SOURCE:START -->.*?<!-- TD-SOURCE:END -->",
+              "<!-- TD-SOURCE:START -->\n" + block + "\n<!-- TD-SOURCE:END -->",
+              text,
+              flags=re.S,
+          )
+          if new != text:
+              readme.write_text(new, encoding="utf-8")
+              print("README 已更新")
+          else:
+              print("README 无需更新")
+          PY
+
+      - name: Commit synced files
+        id: commit
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/jniLibs/arm64-v8a/libtdjson.so tdlib-version.txt README.md
+          if git diff --cached --quiet; then
+            echo "TDLib 已是 ${{ steps.td.outputs.version }}，无文件变化"
+          else
+            git commit -m "chore: sync TDLib to v${{ steps.td.outputs.version }}"
+            git push origin "HEAD:main"
+          fi
+          sha=$(git rev-parse --short=7 HEAD)
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "本次构建版本号（提交）：$sha"
+
+      - name: Skip if this commit is already released
+        id: guard
+        run: |
+          if git ls-remote --tags --exit-code origin "refs/tags/${{ steps.commit.outputs.sha }}" >/dev/null 2>&1; then
+            echo "::notice::${{ steps.commit.outputs.sha }} 已经发过 Release，本次跳过。"
+            echo "skip=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-java@v4
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          packages: 'platforms;android-37.0 build-tools;37.0.0 platform-tools'
+
+      # Google 仓库里只有 platforms;android-37.0，AGP 8.7.3 找的是 platforms/android-37，
+      # 按本地 build-windows.ps1 的做法补一个别名目录并修正元数据
+      - name: Alias SDK platform 37
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ ! -d "$sdk/platforms/android-37" ]; then
+            cp -r "$sdk/platforms/android-37.0" "$sdk/platforms/android-37"
+          fi
+          plt="$sdk/platforms/android-37"
+          sed -i 's/AndroidVersion\.ApiLevel=37\.0/AndroidVersion.ApiLevel=37/' "$plt/source.properties"
+          sed -i \
+            -e 's#platforms;android-37\.0#platforms;android-37#g' \
+            -e 's#<api-level>37\.0</api-level>#<api-level>37</api-level>#g' \
+            -e 's#Android SDK Platform 37\.0#Android SDK Platform 37#g' \
+            "$plt/package.xml" 2>/dev/null || true
+          grep -E 'ApiLevel|ApiLevel' "$plt/source.properties" || true
+
+      - name: Restore signing config
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::缺少 KEYSTORE_BASE64，无法签名"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > localbotapi-release.jks
+          cat > keystore.properties <<EOF
+          storeFile=localbotapi-release.jks
+          storePassword=${KEYSTORE_PASSWORD}
+          keyAlias=${KEY_ALIAS:-localbotapi}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+
+      - name: Build release APK
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon -PappVersion=${{ steps.commit.outputs.sha }}
+
+      - name: Collect artifacts
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          sha="${{ steps.commit.outputs.sha }}"
+          mkdir -p dist
+          cp "app/build/outputs/apk/release/app-release.apk" "dist/LocalBotApi-${sha}-arm64-v8a.apk"
+          git archive --format=zip -o "dist/LocalBotApi-${sha}-source.zip" HEAD
+          cd dist
+          sha256sum ./*.apk ./*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release
+        if: steps.guard.outputs.skip != 'true'
+        uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ steps.commit.outputs.sha }}
+          commit: ${{ steps.commit.outputs.sha }}
+          name: Local Bot API ${{ steps.commit.outputs.sha }} (TDLib ${{ steps.td.outputs.version }})
+          body: |
+            TDLib v${{ steps.td.outputs.version }} · 提交 ${{ steps.commit.outputs.sha }}
+          artifacts: "dist/*"
+          token: ${{ secrets.GITHUB_TOKEN }}
+          allowUpdates: true

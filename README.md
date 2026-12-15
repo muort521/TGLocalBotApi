@@ -46,15 +46,38 @@ curl -s -X POST http://127.0.0.1:8081/local/send
 # 产物：app\build\outputs\apk\release\app-release.apk
 ```
 
+版本号不写死：`versionName` 取当前提交号（如 `8987dee`），`versionCode` 取提交数；CI 用 `-PappVersion=<提交号>` 显式传入，其它机型/环境取不到 git 时回退成 `dev`。TDLib 版本从 `tdlib-version.txt` 读取，编译期注入 `BuildConfig.TD_VERSION`。
+
 Release 签名读取 `keystore.properties` 和对应 `.jks`；这两个文件不应提交到公开仓库。没有签名配置时会回退到 debug 签名，不能用于正式发布。
+
+## 发布
+
+Actions → `release` → Run workflow。`td_tag` 留空即自动取 [muort521/android-libtdjson](https://github.com/muort521/android-libtdjson) 最新 Release，也可以手填 `v1.8.72`。
+
+流水线做的事：
+
+1. 下载对应 Release 的 `jniLibs.tar.gz`，替换 `app/src/main/jniLibs/arm64-v8a/libtdjson.so`，同步 `tdlib-version.txt` 与本文的 TDLib 段落
+2. 有变化就提交 `chore: sync TDLib to vX.Y.Z` 并推送 main
+3. 用该提交的短 SHA 当版本号/标签，签名构建并发布 Release（`LocalBotApi-<sha>-arm64-v8a.apk`、`LocalBotApi-<sha>-source.zip`、`SHA256SUMS.txt`）
+
+同一个提交已经发过 Release 时会跳过，不会重复发。仓库需要配置的 Secrets：
+
+| Secret | 内容 |
+| --- | --- |
+| `KEYSTORE_BASE64` | `localbotapi-release.jks` 的 base64（单行，无换行） |
+| `KEYSTORE_PASSWORD` | keystore 密码 |
+| `KEY_ALIAS` | 密钥别名 |
+| `KEY_PASSWORD` | 密钥密码 |
 
 ## TDLib 来源
 
-`app/src/main/jniLibs/arm64-v8a/libtdjson.so` 来自 [`up9cloud/android-libtdjson`](https://github.com/up9cloud/android-libtdjson) **v1.8.65** Release 的 `jniLibs.tar.gz`；大小 31,947,984 bytes，SHA-256：
+<!-- TD-SOURCE:START -->
+当前 TDLib 版本：**1.8.65**，来自 [muort521/android-libtdjson](https://github.com/muort521/android-libtdjson) 对应 Release 的 `jniLibs.tar.gz`。
 
-```text
-1DDFD787422D81247A1E64160F92DBE8C8CD62B67822E620162E54CE114B9EB9
-```
+- 文件：`app/src/main/jniLibs/arm64-v8a/libtdjson.so`
+- 大小：31,947,984 bytes
+- SHA-256：`1DDFD787422D81247A1E64160F92DBE8C8CD62B67822E620162E54CE114B9EB9`
+<!-- TD-SOURCE:END -->
 
 ## 限制
 
