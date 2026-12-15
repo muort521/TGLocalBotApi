@@ -51,7 +51,7 @@ jobs:
           echo "version=$ver" >>"$GITHUB_OUTPUT"
           echo "TDLib: v$ver"
 
-      - name: Sync libtdjson.so
+      - name: Sync libtdjson.so (4 ABIs)
         env:
           TD_TAG: ${{ steps.td.outputs.tag }}
           TD_VERSION: ${{ steps.td.outputs.version }}
@@ -61,12 +61,28 @@ jobs:
           curl -fsSL "$url" -o /tmp/jniLibs.tar.gz
           rm -rf /tmp/tdlib && mkdir -p /tmp/tdlib
           tar -xzf /tmp/jniLibs.tar.gz -C /tmp/tdlib
-          src=/tmp/tdlib/jniLibs/arm64-v8a/libtdjson.so
-          test -s "$src" || { echo "::error::压缩包里没有 arm64-v8a/libtdjson.so"; exit 1; }
-          ls -l "$src"
-          sha256sum "$src"
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          cp -f "$src" app/src/main/jniLibs/arm64-v8a/libtdjson.so
+          # 逐个核对架构，避免上游打了个错位的包被静默入库
+          expect_arch() {
+            case "$1" in
+              arm64-v8a)   pattern="ARM aarch64" ;;
+              armeabi-v7a) pattern="ARM," ;;
+              x86_64)      pattern="x86-64" ;;
+              x86)         pattern="Intel 80386" ;;
+              *)           echo "::error::未知 ABI $1"; exit 1 ;;
+            esac
+            if ! file -b "$2" | grep -q "$pattern"; then
+              echo "::error::$1 的 libtdjson.so 架构不对：$(file -b "$2")"
+              exit 1
+            fi
+          }
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            src="/tmp/tdlib/jniLibs/$abi/libtdjson.so"
+            test -s "$src" || { echo "::error::压缩包里没有 $abi/libtdjson.so"; exit 1; }
+            expect_arch "$abi" "$src"
+            mkdir -p "app/src/main/jniLibs/$abi"
+            cp -f "$src" "app/src/main/jniLibs/$abi/libtdjson.so"
+            printf '%-12s %12s bytes  %s\n' "$abi" "$(stat -c%s "$src")" "$(sha256sum "$src" | cut -d' ' -f1)"
+          done
           printf '%s\n' "$TD_VERSION" > tdlib-version.txt
 
       - name: Update README TDLib section
@@ -77,17 +93,19 @@ jobs:
           python3 - <<'PY'
           import hashlib, os, pathlib, re
 
-          so = pathlib.Path("app/src/main/jniLibs/arm64-v8a/libtdjson.so")
-          data = so.read_bytes()
+          abis = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"]
           version = os.environ["TD_VERSION"]
-          block = "\n".join([
+          lines = [
               f"当前 TDLib 版本：**{version}**，来自 [muort521/android-libtdjson]"
-              f"(https://github.com/muort521/android-libtdjson) 对应 Release 的 `jniLibs.tar.gz`。",
+              f"(https://github.com/muort521/android-libtdjson) 对应 Release 的 `jniLibs.tar.gz`（含四种 ABI）。",
               "",
-              f"- 文件：`app/src/main/jniLibs/arm64-v8a/libtdjson.so`",
-              f"- 大小：{len(data):,} bytes",
-              f"- SHA-256：`{hashlib.sha256(data).hexdigest()}`",
-          ])
+              "| ABI | 大小 | SHA-256 |",
+              "| --- | --- | --- |",
+          ]
+          for abi in abis:
+              data = pathlib.Path(f"app/src/main/jniLibs/{abi}/libtdjson.so").read_bytes()
+              lines.append(f"| `{abi}` | {len(data):,} bytes | `{hashlib.sha256(data).hexdigest()}` |")
+          block = "\n".join(lines)
           readme = pathlib.Path("README.md")
           text = readme.read_text(encoding="utf-8")
           new = re.sub(
@@ -109,7 +127,7 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add app/src/main/jniLibs/arm64-v8a/libtdjson.so tdlib-version.txt README.md
+          git add app/src/main/jniLibs tdlib-version.txt README.md
           if git diff --cached --quiet; then
             echo "TDLib 已是 ${{ steps.td.outputs.version }}，无文件变化"
           else
@@ -193,7 +211,9 @@ jobs:
           set -euo pipefail
           sha="${{ steps.commit.outputs.sha }}"
           mkdir -p dist
-          cp "app/build/outputs/apk/release/app-release.apk" "dist/LocalBotApi-${sha}-arm64-v8a.apk"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            cp "app/build/outputs/apk/release/app-${abi}-release.apk" "dist/LocalBotApi-${sha}-${abi}.apk"
+          done
           git archive --format=zip -o "dist/LocalBotApi-${sha}-source.zip" HEAD
           cd dist
           sha256sum ./*.apk ./*.zip > SHA256SUMS.txt
@@ -208,6 +228,7 @@ jobs:
           name: Local Bot API ${{ steps.commit.outputs.sha }} (TDLib ${{ steps.td.outputs.version }})
           body: |
             TDLib v${{ steps.td.outputs.version }} · 提交 ${{ steps.commit.outputs.sha }}
+            分架构 APK：arm64-v8a / armeabi-v7a / x86_64 / x86
           artifacts: "dist/*"
           token: ${{ secrets.GITHUB_TOKEN }}
           allowUpdates: true

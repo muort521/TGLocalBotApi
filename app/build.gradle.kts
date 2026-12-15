@@ -67,9 +67,15 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "TD_VERSION", "\"$tdlibVersion\"")
+    }
 
-        ndk {
-            abiFilters += "arm64-v8a"
+    // 每种 ABI 出一个独立 APK（不打通用包），产物名形如 app-arm64-v8a-release.apk
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            isUniversalApk = false
         }
     }
 
