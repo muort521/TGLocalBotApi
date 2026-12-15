@@ -46,7 +46,7 @@ curl -s -X POST http://127.0.0.1:8081/local/send
 # 产物：app\build\outputs\apk\release\app-release.apk
 ```
 
-版本号不写死：`versionName` 取当前提交号（如 `8987dee`），`versionCode` 取提交数；CI 用 `-PappVersion=<提交号>` 显式传入，其它机型/环境取不到 git 时回退成 `dev`。TDLib 版本从 `tdlib-version.txt` 读取，编译期注入 `BuildConfig.TD_VERSION`。
+版本号不写死：`versionName` 是「中国日期 + 提交号」，形如 `2026.12.15-8987dee`（日期按 `Asia/Shanghai` 计算，提交号由 CI 用 `-PappVersion=<提交号>` 传入，本地自动取 HEAD），`versionCode` 取提交数；取不到 git 时回退成 `dev`。TDLib 版本从 `tdlib-version.txt` 读取，编译期注入 `BuildConfig.TD_VERSION`。
 
 Release 签名读取 `keystore.properties` 和对应 `.jks`；这两个文件不应提交到公开仓库。没有签名配置时会回退到 debug 签名，不能用于正式发布。
 

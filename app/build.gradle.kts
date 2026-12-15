@@ -1,4 +1,7 @@
 import java.io.FileInputStream
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Properties
 
 plugins {
@@ -33,11 +36,19 @@ val tdlibVersion: String = rootProject.file("tdlib-version.txt")
     ?.takeIf { it.isNotEmpty() }
     ?: "unknown"
 
-// 版本号用提交号（如 8987dee）；CI 通过 -PappVersion 显式传入，本地自动取 HEAD
-val appVersionName: String = (findProperty("appVersion") as String?)
+// 版本号 = 中国日期 + 提交号，如 2026.12.15-8987dee。
+// 提交号由 CI 通过 -PappVersion 传入，本地自动取 HEAD；日期始终按 Asia/Shanghai 算，
+// 免得 CI 的 UTC 时间和国内差一天。
+val buildDate: String = ZonedDateTime
+    .now(ZoneId.of("Asia/Shanghai"))
+    .format(DateTimeFormatter.ofPattern("yyyy.MM.dd"))
+
+val appCommit: String = (findProperty("appVersion") as String?)
     ?.trim()?.takeIf { it.isNotEmpty() }
     ?: gitOutput("rev-parse", "--short=7", "HEAD")
     ?: "dev"
+
+val appVersionName: String = "$buildDate-$appCommit"
 
 // versionCode 用提交数，保证每次构建单调递增
 val appVersionCode: Int = (findProperty("appVersionCode") as String?)?.toIntOrNull()
