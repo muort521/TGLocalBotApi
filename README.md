@@ -6,7 +6,7 @@ Android 上的本地 Telegram Bot API 服务。应用通过 **TDLib MTProto 直�
 
 ## 功能
 
-- **本地 HTTP API**：`/health`、`getMe`、`sendMessage`、`sendPhoto/sendDocument/sendVideo/sendAudio/sendVoice/sendVideoNote/sendAnimation`、`sendMediaGroup`、`/local/send`。
+- **本地 HTTP API**：`/health`、`/local/send` 及常用 Telegram Bot API 方法（消息、媒体、更新/Webhook、群管理、论坛话题等）；完整接口、参数与示例见 [API.md](API.md)。
 - **多目标管理**：凭据 → Bot → Chat → Thread 四级配置；主界面顶部快速切换当前目标。
 - **聊天式主界面**：TDLib 长连接保持实时消息流，切换页面或回到前台不重新加载；支持清空记录、刷新、点击消息复制。
 - **附件输入**：发送按钮左侧 `+`，支持目录、文件、系统相册媒体，多选和逐项移除。
