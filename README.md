@@ -46,7 +46,7 @@ curl -s -X POST http://127.0.0.1:8081/local/send
 # 产物：app\build\outputs\apk\release\app-<abi>-release.apk（四个）
 ```
 
-版本号不写死：`versionName` 是「中国日期 + 提交号」，形如 `2026.12.15-8987dee`（日期按 `Asia/Shanghai` 计算，提交号由 CI 用 `-PappVersion=<提交号>` 传入，本地自动取 HEAD），`versionCode` 取提交数；取不到 git 时回退成 `dev`。TDLib 版本从 `tdlib-version.txt` 读取，编译期注入 `BuildConfig.TD_VERSION`。
+版本号不写死：`versionName` 是「中国日期 + 提交号」，形如 `2026.12.15-8987dee`（日期按 `Asia/Shanghai` 计算，提交号和提交数由 CI 通过 `-PappVersion=<提交号>`、`-PappVersionCode=<提交数>`、`-PbuildDate=<日期>` 传入，本地自动取 HEAD 和当前日期），`versionCode` 取提交数（如 `20`）；取不到 git 时回退成 `dev`。TDLib 版本从 `tdlib-version.txt` 读取，编译期注入 `BuildConfig.TD_VERSION`。
 
 Release 签名读取 `keystore.properties` 和对应 `.jks`；这两个文件不应提交到公开仓库。没有签名配置时会回退到 debug 签名，不能用于正式发布。
 
@@ -58,7 +58,7 @@ Actions → `release` → Run workflow。`td_tag` 留空即自动取 [muort521/a
 
 1. 下载对应 Release 的 `jniLibs.tar.gz`，按四种 ABI 逐个校验架构后替换 `app/src/main/jniLibs/<abi>/libtdjson.so`，同步 `tdlib-version.txt` 与本文的 TDLib 段落
 2. 有变化就提交 `chore: sync TDLib to vX.Y.Z` 并推送 main
-3. 用该提交的短 SHA 当版本号/标签，签名构建并发布 Release（`LocalBotApi-<sha>-<abi>.apk` 四个、`LocalBotApi-<sha>-source.zip`、`SHA256SUMS.txt`）
+3. 用提交数生成 `versionCode`，标签采用数字前缀保证新版本排在最前：`<提交数>-<短SHA>(TDLib-v<版本>)`（如 `20-45282ed(TDLib-v1.8.72)`）；签名构建并发布 Release，资产名使用 `versionName`：`LocalBotApi-<yyyy.MM.dd>-<sha>-<abi>.apk` 四个、`LocalBotApi-<yyyy.MM.dd>-<sha>-source.zip`、`SHA256SUMS.txt`
 
 同一个提交已经发过 Release 时会跳过，不会重复发。仓库需要配置的 Secrets：
 

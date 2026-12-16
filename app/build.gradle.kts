@@ -37,11 +37,14 @@ val tdlibVersion: String = rootProject.file("tdlib-version.txt")
     ?: "unknown"
 
 // 版本号 = 中国日期 + 提交号，如 2026.12.15-8987dee。
-// 提交号由 CI 通过 -PappVersion 传入，本地自动取 HEAD；日期始终按 Asia/Shanghai 算，
-// 免得 CI 的 UTC 时间和国内差一天。
-val buildDate: String = ZonedDateTime
-    .now(ZoneId.of("Asia/Shanghai"))
-    .format(DateTimeFormatter.ofPattern("yyyy.MM.dd"))
+// 提交号、提交数（versionCode）和日期由 CI 通过 -PappVersion / -PappVersionCode / -PbuildDate 传入，
+// 保证 tag、APK 资产名和应用内 versionName/versionCode 完全一致；本地自动取 HEAD 和当前日期，
+// 日期始终按 Asia/Shanghai 算，免得 CI 的 UTC 时间和国内差一天。
+val buildDate: String = (findProperty("buildDate") as String?)
+    ?.trim()?.takeIf { it.isNotEmpty() }
+    ?: ZonedDateTime
+        .now(ZoneId.of("Asia/Shanghai"))
+        .format(DateTimeFormatter.ofPattern("yyyy.MM.dd"))
 
 val appCommit: String = (findProperty("appVersion") as String?)
     ?.trim()?.takeIf { it.isNotEmpty() }
