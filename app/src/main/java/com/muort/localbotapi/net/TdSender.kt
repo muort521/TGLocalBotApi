@@ -4,6 +4,7 @@ import android.content.Context
 import com.muort.localbotapi.config.BotConfig
 import com.muort.localbotapi.core.BotRuntime
 import com.muort.localbotapi.work.MediaKind
+import com.muort.localbotapi.work.MediaMeta
 import com.muort.localbotapi.work.MediaMetaReader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -16,6 +17,17 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 private data class StagedFile(val file: File, val cleanupDir: File?)
+
+data class AlbumItem(
+    val upload: UploadFile,
+    val kind: MediaKind,
+    val caption: JSONObject? = null,
+    val showCaptionAbove: Boolean = false,
+    val hasSpoiler: Boolean = false,
+    val disableContentTypeDetection: Boolean = false,
+    val remoteFileId: Int? = null,
+    val metaOverride: MediaMeta? = null
+)
 
 class TdSender(
     private val context: Context,
@@ -56,15 +68,47 @@ class TdSender(
         target: SendTarget,
         replyMarkup: JSONObject? = null,
         replyToMessageId: Long? = null
+    ): JSONObject {
+        val captionText = caption?.trim()?.takeIf { it.isNotEmpty() }
+        val formattedCaption = captionText?.let {
+            td.parseFormattedText(clamp(it, 1024), target.parseMode)
+        }
+        return sendSingleFormatted(
+            kind,
+            upload,
+            formattedCaption,
+            target,
+            replyMarkup,
+            replyToMessageId
+        )
+    }
+
+    suspend fun sendSingleFormatted(
+        kind: MediaKind,
+        upload: UploadFile,
+        caption: JSONObject?,
+        target: SendTarget,
+        replyMarkup: JSONObject? = null,
+        replyToMessageId: Long? = null,
+        showCaptionAbove: Boolean = false,
+        hasSpoiler: Boolean = false,
+        disableContentTypeDetection: Boolean = false,
+        remoteFileId: Int? = null,
+        metaOverride: MediaMeta? = null
     ): JSONObject = withContext(Dispatchers.IO) {
-        val staged = stage(upload)
-        try {
+        if (remoteFileId != null) {
             val content = buildContent(
                 kind,
-                staged.file,
+                upload.localPath?.let { File(it) } ?: File("/dev/null"),
                 upload.name,
+                null,
+                target.parseMode,
                 caption,
-                target.parseMode
+                showCaptionAbove,
+                hasSpoiler,
+                disableContentTypeDetection,
+                remoteFileId,
+                metaOverride
             )
             td.sendMessage(
                 target.chatId,
@@ -75,8 +119,32 @@ class TdSender(
                 replyToMessageId,
                 replyMarkup
             )
-        } finally {
-            cleanup(staged)
+        } else {
+            val staged = stage(upload)
+            try {
+                val content = buildContent(
+                    kind,
+                    staged.file,
+                    upload.name,
+                    null,
+                    target.parseMode,
+                    caption,
+                    showCaptionAbove,
+                    hasSpoiler,
+                    disableContentTypeDetection
+                )
+                td.sendMessage(
+                    target.chatId,
+                    target.threadId,
+                    content,
+                    target.disableNotification,
+                    target.protectContent,
+                    replyToMessageId,
+                    replyMarkup
+                )
+            } finally {
+                cleanup(staged)
+            }
         }
     }
 
@@ -84,30 +152,59 @@ class TdSender(
         items: List<Pair<UploadFile, MediaKind>>,
         caption: String?,
         target: SendTarget
+    ): JSONArray {
+        val captionText = caption?.trim()?.takeIf { it.isNotEmpty() }
+        val formattedCaption = captionText?.let {
+            td.parseFormattedText(clamp(it, 1024), target.parseMode)
+        }
+        val prepared = items.mapIndexed { index, (upload, kind) ->
+            AlbumItem(
+                upload = upload,
+                kind = kind,
+                caption = if (index == items.lastIndex) formattedCaption else null
+            )
+        }
+        return sendAlbumFormatted(prepared, target)
+    }
+
+    suspend fun sendAlbumFormatted(
+        items: List<AlbumItem>,
+        target: SendTarget,
+        replyToMessageId: Long? = null
     ): JSONArray = withContext(Dispatchers.IO) {
         require(items.size in 2..10) { "A media group must contain 2 to 10 items" }
-        val family = albumFamily(items.first().second)
+        val family = albumFamily(items.first().kind)
         require(family != "single") { "Voice notes, animations and video notes cannot be sent as an album" }
-        require(items.all { albumFamily(it.second) == family }) {
+        require(items.all { albumFamily(it.kind) == family }) {
             "Documents and audio files can only be grouped with the same type"
         }
 
         val batchId = UUID.randomUUID().toString()
-        val stagedFiles = ArrayList<StagedFile>()
+        val stagedFiles = ArrayList<StagedFile?>()
         try {
-            items.forEachIndexed { index, (upload, _) ->
-                stagedFiles.add(stage(upload, "$batchId-$index"))
+            items.forEachIndexed { index, item ->
+                if (item.remoteFileId != null) {
+                    stagedFiles.add(null)
+                } else {
+                    stagedFiles.add(stage(item.upload, "$batchId-$index"))
+                }
             }
             val contents = ArrayList<JSONObject>()
-            items.forEachIndexed { index, (upload, kind) ->
-                val captionForItem = if (index == items.lastIndex) caption else null
+            items.forEachIndexed { index, item ->
+                val staged = stagedFiles[index]
                 contents.add(
                     buildContent(
-                        kind,
-                        stagedFiles[index].file,
-                        upload.name,
-                        captionForItem,
-                        target.parseMode
+                        item.kind,
+                        staged?.file ?: item.upload.localPath?.let { File(it) } ?: File("/dev/null"),
+                        item.upload.name,
+                        null,
+                        target.parseMode,
+                        item.caption,
+                        item.showCaptionAbove,
+                        item.hasSpoiler,
+                        item.disableContentTypeDetection,
+                        item.remoteFileId,
+                        item.metaOverride
                     )
                 )
             }
@@ -116,10 +213,69 @@ class TdSender(
                 target.threadId,
                 contents,
                 target.disableNotification,
-                target.protectContent
+                target.protectContent,
+                replyToMessageId
             )
         } finally {
-            stagedFiles.forEach { cleanup(it) }
+            stagedFiles.forEach { it?.let { staged -> cleanup(staged) } }
+        }
+    }
+
+    suspend fun sendSticker(
+        upload: UploadFile,
+        width: Int,
+        height: Int,
+        emoji: String,
+        target: SendTarget,
+        replyMarkup: JSONObject? = null,
+        replyToMessageId: Long? = null,
+        remoteFileId: Int? = null
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val content = JSONObject()
+            .put("@type", "inputMessageSticker")
+            .put(
+                "sticker",
+                JSONObject()
+                    .put("@type", "inputSticker")
+                    .put(
+                        "sticker",
+                        if (remoteFileId != null) inputFileId(remoteFileId)
+                        else {
+                            // Local sticker is staged below.
+                            JSONObject().put("@type", "inputFileLocal")
+                        }
+                    )
+                    .put("thumbnail", JSONObject.NULL)
+                    .put("width", width.coerceAtLeast(1))
+                    .put("height", height.coerceAtLeast(1))
+            )
+            .put("emoji", emoji.ifBlank { "🙂" })
+        if (remoteFileId != null) {
+            td.sendMessage(
+                target.chatId,
+                target.threadId,
+                content,
+                target.disableNotification,
+                target.protectContent,
+                replyToMessageId,
+                replyMarkup
+            )
+        } else {
+            val staged = stage(upload)
+            try {
+                content.getJSONObject("sticker").put("sticker", inputFileLocal(staged.file))
+                td.sendMessage(
+                    target.chatId,
+                    target.threadId,
+                    content,
+                    target.disableNotification,
+                    target.protectContent,
+                    replyToMessageId,
+                    replyMarkup
+                )
+            } finally {
+                cleanup(staged)
+            }
         }
     }
 
@@ -139,15 +295,23 @@ class TdSender(
         file: File,
         displayName: String,
         caption: String?,
-        parseMode: String
+        parseMode: String,
+        formattedCaption: JSONObject? = null,
+        showCaptionAbove: Boolean = false,
+        hasSpoiler: Boolean = false,
+        disableContentTypeDetection: Boolean = false,
+        remoteFileId: Int? = null,
+        metaOverride: MediaMeta? = null
     ): JSONObject {
         val size = file.length()
         val captionText = caption?.trim()?.takeIf { it.isNotEmpty() }
-        val formattedCaption = captionText?.let {
-            td.parseFormattedText(clamp(it, 1024), parseMode)
+        val captionValue: Any = formattedCaption
+            ?: captionText?.let { td.parseFormattedText(clamp(it, 1024), parseMode) }
+            ?: JSONObject.NULL
+        val meta by lazy {
+            metaOverride ?: if (remoteFileId != null) MediaMeta()
+            else MediaMetaReader.read(file.absolutePath, kind)
         }
-        val captionValue = formattedCaption ?: JSONObject.NULL
-        val meta by lazy { MediaMetaReader.read(file.absolutePath, kind) }
 
         return when (kind) {
             MediaKind.PHOTO -> {
@@ -157,7 +321,7 @@ class TdSender(
                 val probe = meta
                 val photo = JSONObject()
                     .put("@type", "inputPhoto")
-                    .put("photo", inputFileLocal(file))
+                    .put("photo", inputFile(file, remoteFileId))
                     .put("thumbnail", JSONObject.NULL)
                     .put("video", JSONObject.NULL)
                     .put("added_sticker_file_ids", JSONArray())
@@ -167,16 +331,16 @@ class TdSender(
                     .put("@type", "inputMessagePhoto")
                     .put("photo", photo)
                     .put("caption", captionValue)
-                    .put("show_caption_above_media", false)
+                    .put("show_caption_above_media", showCaptionAbove)
                     .put("self_destruct_type", JSONObject.NULL)
-                    .put("has_spoiler", false)
+                    .put("has_spoiler", hasSpoiler)
             }
 
             MediaKind.VIDEO -> {
                 val probe = meta
                 val video = JSONObject()
                     .put("@type", "inputVideo")
-                    .put("video", inputFileLocal(file))
+                    .put("video", inputFile(file, remoteFileId))
                     .put("thumbnail", JSONObject.NULL)
                     .put("cover", JSONObject.NULL)
                     .put("start_timestamp", 0)
@@ -189,16 +353,16 @@ class TdSender(
                     .put("@type", "inputMessageVideo")
                     .put("video", video)
                     .put("caption", captionValue)
-                    .put("show_caption_above_media", false)
+                    .put("show_caption_above_media", showCaptionAbove)
                     .put("self_destruct_type", JSONObject.NULL)
-                    .put("has_spoiler", false)
+                    .put("has_spoiler", hasSpoiler)
             }
 
             MediaKind.AUDIO -> {
                 val probe = meta
                 val audio = JSONObject()
                     .put("@type", "inputAudio")
-                    .put("audio", inputFileLocal(file))
+                    .put("audio", inputFile(file, remoteFileId))
                     .put("album_cover_thumbnail", JSONObject.NULL)
                     .put("duration", probe.durationSeconds.coerceAtLeast(0))
                     .put("title", probe.title)
@@ -213,7 +377,7 @@ class TdSender(
                 val probe = meta
                 JSONObject()
                     .put("@type", "inputMessageVoiceNote")
-                    .put("voice_note", inputFileLocal(file))
+                    .put("voice_note", inputFile(file, remoteFileId))
                     .put("duration", probe.durationSeconds.coerceAtLeast(0))
                     .put("waveform", "")
                     .put("caption", captionValue)
@@ -224,7 +388,7 @@ class TdSender(
                 val probe = meta
                 val animation = JSONObject()
                     .put("@type", "inputAnimation")
-                    .put("animation", inputFileLocal(file))
+                    .put("animation", inputFile(file, remoteFileId))
                     .put("thumbnail", JSONObject.NULL)
                     .put("added_sticker_file_ids", JSONArray())
                     .put("duration", probe.durationSeconds.coerceAtLeast(0))
@@ -234,8 +398,8 @@ class TdSender(
                     .put("@type", "inputMessageAnimation")
                     .put("animation", animation)
                     .put("caption", captionValue)
-                    .put("show_caption_above_media", false)
-                    .put("has_spoiler", false)
+                    .put("show_caption_above_media", showCaptionAbove)
+                    .put("has_spoiler", hasSpoiler)
             }
 
             MediaKind.VIDEO_NOTE -> {
@@ -243,7 +407,7 @@ class TdSender(
                 val length = probe.width.coerceAtLeast(probe.height).coerceIn(1, 640)
                 JSONObject()
                     .put("@type", "inputMessageVideoNote")
-                    .put("video_note", inputFileLocal(file))
+                    .put("video_note", inputFile(file, remoteFileId))
                     .put("thumbnail", JSONObject.NULL)
                     .put("duration", probe.durationSeconds.coerceIn(0, 60))
                     .put("length", length)
@@ -253,9 +417,9 @@ class TdSender(
             MediaKind.DOCUMENT -> {
                 val document = JSONObject()
                     .put("@type", "inputDocument")
-                    .put("document", inputFileLocal(file))
+                    .put("document", inputFile(file, remoteFileId))
                     .put("thumbnail", JSONObject.NULL)
-                    .put("disable_content_type_detection", false)
+                    .put("disable_content_type_detection", disableContentTypeDetection)
                 JSONObject()
                     .put("@type", "inputMessageDocument")
                     .put("document", document)
@@ -263,6 +427,13 @@ class TdSender(
             }
         }
     }
+
+    private fun inputFile(file: File, remoteFileId: Int?): JSONObject =
+        if (remoteFileId != null) inputFileId(remoteFileId) else inputFileLocal(file)
+
+    private fun inputFileId(id: Int): JSONObject = JSONObject()
+        .put("@type", "inputFileId")
+        .put("id", id)
 
     private fun inputFileLocal(file: File): JSONObject = JSONObject()
         .put("@type", "inputFileLocal")
@@ -339,3 +510,5 @@ class TdSender(
         return text.take(limit - 1) + "…"
     }
 }
+
+

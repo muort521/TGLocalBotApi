@@ -804,6 +804,121 @@ class TdClient(
     }
 
     /**
+     * Resolves the real avatar of the selected chat or forum topic. For a topic the
+     * topic icon takes precedence over the group photo, matching Telegram's own UI.
+     */
+    suspend fun conversationAvatar(chatRaw: String, threadId: Long?): ConversationAvatarInfo? {
+        val chat = resolveTarget(chatRaw)
+        val chatObject = runCatching {
+            request(
+                JSONObject()
+                    .put("@type", "getChat")
+                    .put("chat_id", chat.id),
+                15_000L
+            )
+        }.getOrNull()
+        val title = chatObject?.optString("title").orEmpty().trim()
+        val (avatarId, avatarPath) = avatarFromFile(
+            chatObject?.optJSONObject("photo")?.optJSONObject("small")
+        )
+        val isTopic = threadId != null && threadId > 0L && chat.isForum
+        if (!isTopic) {
+            return ConversationAvatarInfo(
+                chatTitle = title,
+                avatarFileKey = tdFileKey(avatarId),
+                avatarPath = avatarPath,
+                avatarFileId = avatarId,
+                isTopic = false,
+                topicTitle = null,
+                topicIconColor = null,
+                topicIconEmoji = null,
+                topicAvatarFileKey = null,
+                topicAvatarPath = null,
+                topicAvatarFileId = 0
+            )
+        }
+
+        val topic = fetchForumTopic(chat.id, threadId!!)
+        val info = topic?.optJSONObject("info")
+        val icon = info?.optJSONObject("icon")
+        val topicTitle = info?.optString("name").orEmpty().trim().ifBlank { null }
+        val topicColor = icon?.optInt("color", 0)?.takeIf { it != 0 }
+        val customEmojiId = icon?.optLong("custom_emoji_id", 0L) ?: 0L
+        var emoji: String? = null
+        var topicFileId = 0
+        var topicPath: String? = null
+        if (customEmojiId != 0L) {
+            val sticker = runCatching {
+                request(
+                    JSONObject()
+                        .put("@type", "getCustomEmojiStickers")
+                        .put("custom_emoji_ids", JSONArray().put(customEmojiId)),
+                    15_000L
+                )
+            }.getOrNull()
+                ?.optJSONArray("stickers")
+                ?.optJSONObject(0)
+            if (sticker != null) {
+                emoji = sticker.optString("emoji").trim().ifBlank { null }
+                val fromThumb = avatarFromFile(
+                    sticker.optJSONObject("thumbnail")?.optJSONObject("file")
+                )
+                if (fromThumb.first > 0) {
+                    topicFileId = fromThumb.first
+                    topicPath = fromThumb.second
+                } else if (!sticker.optBoolean("is_animated", false) &&
+                    !sticker.optBoolean("is_video", false)
+                ) {
+                    val fromSticker = avatarFromFile(sticker.optJSONObject("sticker"))
+                    topicFileId = fromSticker.first
+                    topicPath = fromSticker.second
+                }
+            }
+        }
+        return ConversationAvatarInfo(
+            chatTitle = title,
+            avatarFileKey = tdFileKey(avatarId),
+            avatarPath = avatarPath,
+            avatarFileId = avatarId,
+            isTopic = true,
+            topicTitle = topicTitle,
+            topicIconColor = topicColor,
+            topicIconEmoji = emoji,
+            topicAvatarFileKey = tdFileKey(topicFileId),
+            topicAvatarPath = topicPath,
+            topicAvatarFileId = topicFileId
+        )
+    }
+
+    private suspend fun fetchForumTopic(chatId: Long, topicId: Long): JSONObject? {
+        val direct = runCatching {
+            request(
+                JSONObject()
+                    .put("@type", "getForumTopic")
+                    .put("chat_id", chatId)
+                    .put("forum_topic_id", topicId.toInt()),
+                15_000L
+            )
+        }.onFailure {
+            BotRuntime.log("getForumTopic failed: ${it.message}")
+        }.getOrNull()
+        if (direct?.optJSONObject("info") != null) return direct
+
+        val byIds = runCatching {
+            request(
+                JSONObject()
+                    .put("@type", "getForumTopicsByID")
+                    .put("chat_id", chatId)
+                    .put("forum_topic_ids", JSONArray().put(topicId.toInt())),
+                15_000L
+            )
+        }.onFailure {
+            BotRuntime.log("getForumTopicsByID failed: ${it.message}")
+        }.getOrNull()
+        return byIds?.optJSONArray("topics")?.optJSONObject(0)
+    }
+
+    /**
      * Fetches a message from TDLib's local database. Used to re-resolve current
      * file ids after a TDLib restart, because persisted `td:` ids can become stale.
      */
@@ -856,6 +971,20 @@ class TdClient(
         val avatarFileKey: String?,
         val avatarPath: String?,
         val avatarFileId: Int
+    )
+
+    data class ConversationAvatarInfo(
+        val chatTitle: String,
+        val avatarFileKey: String?,
+        val avatarPath: String?,
+        val avatarFileId: Int,
+        val isTopic: Boolean,
+        val topicTitle: String?,
+        val topicIconColor: Int?,
+        val topicIconEmoji: String?,
+        val topicAvatarFileKey: String?,
+        val topicAvatarPath: String?,
+        val topicAvatarFileId: Int
     )
 
     private data class SenderInfo(
@@ -940,7 +1069,11 @@ class TdClient(
     suspend fun parseFormattedText(text: String, parseMode: String): JSONObject {
         val mode = when (parseMode.trim().uppercase()) {
             "HTML" -> JSONObject().put("@type", "textParseModeHTML")
-            "MARKDOWN", "MARKDOWNV2", "MD" -> JSONObject()
+            // Legacy "Markdown" and "MarkdownV2" are different grammars in Telegram.
+            "MARKDOWN" -> JSONObject()
+                .put("@type", "textParseModeMarkdown")
+                .put("version", 1)
+            "MARKDOWNV2", "MD" -> JSONObject()
                 .put("@type", "textParseModeMarkdown")
                 .put("version", 2)
             else -> null
@@ -951,13 +1084,38 @@ class TdClient(
                 .put("text", text)
                 .put("entities", JSONArray())
         }
-        return request(
+        if (parseMode.isNotBlank() && parseMode.trim().uppercase() !in KNOWN_PARSE_MODES) {
+            throw TdException(400, "Bad Request: unsupported parse_mode")
+        }
+        return try {
+            request(
+                JSONObject()
+                    .put("@type", "parseTextEntities")
+                    .put("text", text)
+                    .put("parse_mode", mode),
+                30_000L
+            )
+        } catch (e: TdException) {
+            val detail = e.message.orEmpty()
+            throw TdException(
+                e.code,
+                "Bad Request: can't parse entities: " + detail.substringAfter("Can't parse", detail)
+            )
+        }
+    }
+
+    private fun replyObject(replyToMessageId: Long?): Any {
+        return if (replyToMessageId != null && replyToMessageId > 0L) {
             JSONObject()
-                .put("@type", "parseTextEntities")
-                .put("text", text)
-                .put("parse_mode", mode),
-            30_000L
-        )
+                .put("@type", "inputMessageReplyToMessage")
+                // Bot API message ids are server ids; TDLib packs local bits below bit 20.
+                .put("message_id", replyToMessageId shl 20)
+                .put("quote", JSONObject.NULL)
+                .put("checklist_task_id", 0)
+                .put("poll_option_id", "")
+        } else {
+            JSONObject.NULL
+        }
     }
 
     suspend fun sendMessage(
@@ -970,22 +1128,11 @@ class TdClient(
         replyMarkup: JSONObject? = null
     ): JSONObject {
         val target = resolveTarget(chatId)
-        val replyTo = if (replyToMessageId != null && replyToMessageId > 0L) {
-            JSONObject()
-                .put("@type", "inputMessageReplyToMessage")
-                // Bot API message ids are server ids; TDLib packs local bits below bit 20.
-                .put("message_id", replyToMessageId shl 20)
-                .put("quote", JSONObject.NULL)
-                .put("checklist_task_id", 0)
-                .put("poll_option_id", "")
-        } else {
-            JSONObject.NULL
-        }
         val request = JSONObject()
             .put("@type", "sendMessage")
             .put("chat_id", target.id)
             .put("topic_id", topicId(threadId, target.isForum))
-            .put("reply_to", replyTo)
+            .put("reply_to", replyObject(replyToMessageId))
             .put("options", sendOptions(disableNotification, protectContent))
             .put("reply_markup", replyMarkup ?: JSONObject.NULL)
             .put("input_message_content", content)
@@ -1008,7 +1155,8 @@ class TdClient(
         threadId: Long?,
         contents: List<JSONObject>,
         disableNotification: Boolean,
-        protectContent: Boolean
+        protectContent: Boolean,
+        replyToMessageId: Long? = null
     ): JSONArray {
         require(contents.size in 2..10) { "A media group must contain 2 to 10 items" }
         val target = resolveTarget(chatId)
@@ -1018,7 +1166,7 @@ class TdClient(
             .put("@type", "sendMessageAlbum")
             .put("chat_id", target.id)
             .put("topic_id", topicId(threadId, target.isForum))
-            .put("reply_to", JSONObject.NULL)
+            .put("reply_to", replyObject(replyToMessageId))
             .put("options", sendOptions(disableNotification, protectContent))
             .put("input_message_contents", array)
         val result = request(request, 600_000L)
@@ -1162,5 +1310,9 @@ class TdClient(
         }
         messageWaiters.clear()
         runCatching { JsonClient.td_json_client_destroy(clientPointer) }
+    }
+
+    companion object {
+        val KNOWN_PARSE_MODES = setOf("HTML", "MARKDOWN", "MARKDOWNV2", "MD")
     }
 }

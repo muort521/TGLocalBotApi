@@ -306,6 +306,7 @@ class BotService : Service() {
         }
         BotRuntime.activeTarget.value = target
         scope.launch { refreshBotProfile(client, target) }
+        scope.launch { refreshConversationProfile(client, target) }
 
         if (server != null && tdClient?.isReady == true && tdKey == target.sessionKey) {
             BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
@@ -383,6 +384,9 @@ class BotService : Service() {
         if (tdClient?.isReady == true && tdKey == target.sessionKey) {
             store.saveApp(nextApp)
             BotRuntime.activeTarget.value = target
+            tdClient?.let { readyClient ->
+                scope.launch { refreshConversationProfile(readyClient, target) }
+            }
             BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
             BotRuntime.setStatus(getString(R.string.status_connected))
             return
@@ -427,6 +431,7 @@ class BotService : Service() {
         store.saveApp(nextApp)
         BotRuntime.activeTarget.value = target
         scope.launch { refreshBotProfile(newClient, target) }
+        scope.launch { refreshConversationProfile(newClient, target) }
         BotRuntime.serviceState.value = BotRuntime.ServiceState.RUNNING
         BotRuntime.setStatus(getString(R.string.status_connected))
         updateNotification(
@@ -466,6 +471,92 @@ class BotService : Service() {
             avatarFileKey = info.avatarFileKey,
             avatarPath = path ?: info.avatarPath
         )
+    }
+
+    /** Fetches the real photo/icon of the selected chat or forum topic for the header. */
+    private suspend fun refreshConversationProfile(client: TdClient, target: ResolvedTarget) {
+        val targetKey = target.uiKey
+        if (BotRuntime.activeTarget.value?.uiKey != targetKey) return
+        val fallbackChatTitle = target.chat.label
+            .ifBlank { target.chat.username.orEmpty() }
+            .ifBlank {
+                target.chat.chatId
+                    .removePrefix("-100")
+                    .removePrefix("-")
+                    .ifBlank { target.chat.chatId }
+            }
+        val isTopicFallback = target.chat.isForum && target.thread.threadId != null
+        val fallbackTopicTitle = if (isTopicFallback) {
+            target.thread.label.ifBlank { target.thread.threadId?.toString().orEmpty() }
+        } else {
+            null
+        }
+        fun publish(profile: BotRuntime.ConversationProfile) {
+            if (BotRuntime.activeTarget.value?.uiKey == targetKey) {
+                BotRuntime.conversationProfile.value = profile
+            }
+        }
+        publish(
+            BotRuntime.ConversationProfile(
+                targetKey = targetKey,
+                chatTitle = fallbackChatTitle,
+                isTopic = isTopicFallback,
+                topicTitle = fallbackTopicTitle
+            )
+        )
+        val info = runCatching {
+            client.conversationAvatar(target.chat.chatId, target.thread.threadId)
+        }.onFailure {
+            BotRuntime.log("Conversation avatar lookup failed: ${it.message}")
+        }.getOrNull() ?: return
+        val withInfo = BotRuntime.ConversationProfile(
+            targetKey = targetKey,
+            chatTitle = info.chatTitle.ifBlank { fallbackChatTitle },
+            avatarFileKey = info.avatarFileKey,
+            avatarPath = info.avatarPath,
+            isTopic = info.isTopic,
+            topicTitle = info.topicTitle ?: fallbackTopicTitle,
+            topicIconColor = info.topicIconColor,
+            topicIconEmoji = info.topicIconEmoji,
+            topicAvatarFileKey = info.topicAvatarFileKey,
+            topicAvatarPath = info.topicAvatarPath
+        )
+        publish(withInfo)
+        val chatPath = if (info.isTopic) {
+            info.avatarPath
+        } else {
+            resolveAvatarFile(client, info.avatarFileId, info.avatarFileKey, info.avatarPath)
+        }
+        val topicPath = if (info.isTopic) {
+            resolveAvatarFile(
+                client,
+                info.topicAvatarFileId,
+                info.topicAvatarFileKey,
+                info.topicAvatarPath
+            )
+        } else {
+            null
+        }
+        publish(withInfo.copy(avatarPath = chatPath, topicAvatarPath = topicPath))
+    }
+
+    private suspend fun resolveAvatarFile(
+        client: TdClient,
+        fileId: Int,
+        fileKey: String?,
+        existingPath: String?
+    ): String? {
+        existingPath?.takeIf { it.isNotBlank() && File(it).isFile }?.let { return it }
+        if (fileId <= 0) return null
+        runCatching {
+            client.downloadFile(fileId, synchronous = true, timeoutMillis = 20_000L)
+        }.onFailure {
+            BotRuntime.log("Conversation avatar download failed ($fileId): ${it.message}")
+        }
+        return fileKey?.let { BotRuntime.mediaPaths.value[it] }
+            ?.takeIf { File(it).isFile }
+            ?: runCatching { client.cachedFilePath(fileId) }.getOrNull()
+            ?: existingPath
     }
 
     private suspend fun ensureTdClientInternal(config: BotConfig, key: String): TdClient? {
@@ -733,18 +824,20 @@ class BotService : Service() {
             .put("chat", JSONObject().put("id", chatId).put("type", if (chatId < 0) "supergroup" else "private"))
             .put("from", from)
             .put("text", messageText)
+        val callbackId = com.muort.localbotapi.botapi.CallbackRegistry.register(
+            token,
+            chatId,
+            cloudMessageId
+        )
         val callbackQuery = JSONObject()
-            .put(
-                "id",
-                (System.currentTimeMillis() * 1000L + (0..999).random()).toString()
-            )
+            .put("id", callbackId)
             .put("from", from)
             .put("message", message)
             .put("chat_instance", chatId.toString())
             .put("data", data)
         val payload = JSONObject().put("callback_query", callbackQuery)
         com.muort.localbotapi.botapi.UpdateQueue.get(this).append(token, payload)
-        BotRuntime.log("Callback query queued: message=$cloudMessageId data=$data")
+        BotRuntime.log("Callback query queued: id=$callbackId message=$cloudMessageId data=$data")
         BotRuntime.notice(getString(R.string.chat_callback_sent))
     }
 
@@ -1005,6 +1098,7 @@ class BotService : Service() {
                 tdClient?.lastError() ?: getString(R.string.error_tdlib_start)
             )
             BotRuntime.activeTarget.value = target
+            scope.launch { refreshConversationProfile(client, target) }
             val loaded = client.loadHistory(
                 chatRaw = target.chat.chatId,
                 threadId = target.thread.threadId,

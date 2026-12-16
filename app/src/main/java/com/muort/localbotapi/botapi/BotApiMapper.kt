@@ -3,8 +3,10 @@ package com.muort.localbotapi.botapi
 import android.util.Base64
 import com.muort.localbotapi.core.BotRuntime
 import com.muort.localbotapi.net.TdClient
+import com.muort.localbotapi.work.MediaMeta
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -118,7 +120,22 @@ class BotApiMapper(private val td: TdClient) {
                 "updatePollAnswer" -> {
                     val body = JSONObject()
                         .put("poll_id", raw.optLong("poll_id").toString())
-                        .put("option_ids", raw.optJSONArray("option_ids") ?: JSONArray())
+                    val positions = raw.optJSONArray("option_positions")
+                    val rawOptionIds = raw.optJSONArray("option_ids")
+                    val optionIds = JSONArray()
+                    if (positions != null && positions.length() > 0) {
+                        for (i in 0 until positions.length()) optionIds.put(positions.optInt(i))
+                    } else if (rawOptionIds != null) {
+                        for (i in 0 until rawOptionIds.length()) {
+                            val value = rawOptionIds.opt(i)
+                            val numeric = when (value) {
+                                is Number -> value.toInt()
+                                else -> value?.toString()?.toIntOrNull()
+                            }
+                            if (numeric != null) optionIds.put(numeric)
+                        }
+                    }
+                    body.put("option_ids", optionIds)
                     val voter = raw.optJSONObject("voter_id")
                     when (voter?.optString("@type")) {
                         "messageSenderUser" -> body.put("user", user(voter.optLong("user_id")))
@@ -199,8 +216,96 @@ class BotApiMapper(private val td: TdClient) {
         val editDate = message.optLong("edit_date", 0L)
         if (editDate > 0L) out.put("edit_date", editDate)
         if (message.optBoolean("has_protected_content", false)) out.put("has_protected_content", true)
+        message.optJSONObject("reply_markup")?.let { markup ->
+            val mapped = replyMarkup(markup)
+            if (mapped != null) out.put("reply_markup", mapped)
+        }
 
         return out
+    }
+
+    private fun replyMarkup(markup: JSONObject): JSONObject? {
+        return when (markup.optString("@type")) {
+            "replyMarkupInlineKeyboard" -> {
+                val rows = JSONArray()
+                val rawRows = markup.optJSONArray("rows") ?: JSONArray()
+                for (r in 0 until rawRows.length()) {
+                    val row = rawRows.optJSONArray(r) ?: continue
+                    val outRow = JSONArray()
+                    for (c in 0 until row.length()) {
+                        val btn = row.optJSONObject(c) ?: continue
+                        val type = btn.optJSONObject("type") ?: continue
+                        val outBtn = JSONObject().put("text", btn.optString("text"))
+                        when (type.optString("@type")) {
+                            "inlineKeyboardButtonTypeCallback" -> {
+                                val encoded = type.optString("data")
+                                val data = runCatching {
+                                    String(android.util.Base64.decode(encoded, android.util.Base64.DEFAULT))
+                                }.getOrDefault(encoded)
+                                outBtn.put("callback_data", data)
+                            }
+                            "inlineKeyboardButtonTypeCallbackGame" -> outBtn.put("callback_game", JSONObject())
+                            "inlineKeyboardButtonTypeUrl" -> outBtn.put("url", type.optString("url"))
+                            "inlineKeyboardButtonTypeLoginUrl" ->
+                                outBtn.put("login_url", type.optJSONObject("url") ?: JSONObject().put("url", type.optString("url")))
+                            "inlineKeyboardButtonTypeSwitchInline" -> {
+                                val target = type.optJSONObject("target_chat")?.optString("@type")
+                                if (target == "targetChatCurrent") {
+                                    outBtn.put("switch_inline_query_current_chat", type.optString("query"))
+                                } else if (target == "targetChatChosen") {
+                                    // Bot API has no exact equivalent; keep the query usable.
+                                    outBtn.put("switch_inline_query", type.optString("query"))
+                                } else {
+                                    outBtn.put("switch_inline_query", type.optString("query"))
+                                }
+                            }
+                            "inlineKeyboardButtonTypeWebApp" -> {
+                                outBtn.put("web_app", JSONObject().put("url", type.optString("url")))
+                            }
+                            "inlineKeyboardButtonTypeCopyText" ->
+                                outBtn.put("copy_text", JSONObject().put("text", type.optString("text")))
+                            "inlineKeyboardButtonTypePay" -> outBtn.put("pay", true)
+                            else -> Unit
+                        }
+                        outRow.put(outBtn)
+                    }
+                    rows.put(outRow)
+                }
+                JSONObject().put("inline_keyboard", rows)
+            }
+
+            "replyMarkupShowKeyboard" -> {
+                val rows = JSONArray()
+                val rawRows = markup.optJSONArray("rows") ?: JSONArray()
+                for (r in 0 until rawRows.length()) {
+                    val row = rawRows.optJSONArray(r) ?: continue
+                    val outRow = JSONArray()
+                    for (c in 0 until row.length()) {
+                        val btn = row.optJSONObject(c) ?: continue
+                        outRow.put(JSONObject().put("text", btn.optString("text")))
+                    }
+                    rows.put(outRow)
+                }
+                JSONObject()
+                    .put("keyboard", rows)
+                    .put("is_persistent", markup.optBoolean("is_persistent", false))
+                    .put("resize_keyboard", markup.optBoolean("resize_keyboard", false))
+                    .put("one_time_keyboard", markup.optBoolean("one_time_keyboard", false))
+                    .put("input_field_placeholder", markup.optString("input_field_placeholder"))
+                    .put("selective", markup.optBoolean("selective", false))
+            }
+
+            "replyMarkupForceReply" -> JSONObject()
+                .put("force_reply", true)
+                .put("input_field_placeholder", markup.optString("input_field_placeholder"))
+                .put("selective", markup.optBoolean("selective", false))
+
+            "replyMarkupRemoveKeyboard" -> JSONObject()
+                .put("remove_keyboard", true)
+                .put("selective", markup.optBoolean("selective", false))
+
+            else -> null
+        }
     }
 
     private fun forumThreadId(message: JSONObject): Long {
@@ -234,49 +339,75 @@ class BotApiMapper(private val td: TdClient) {
             }
 
             "messagePhoto" -> {
-                val sizes = content.optJSONArray("sizes") ?: JSONArray()
+                // TDLib wraps sizes in photo: { sizes: [ photoSize, ... ] }.
+                val photoObject = content.optJSONObject("photo")
+                val sizes = photoObject?.optJSONArray("sizes") ?: JSONArray()
                 val photos = JSONArray()
                 for (index in 0 until sizes.length()) {
                     val size = sizes.optJSONObject(index) ?: continue
                     val file = size.optJSONObject("photo") ?: continue
-                    photos.put(
-                        JSONObject()
-                            .put("file_id", fileId(file))
-                            .put("file_unique_id", fileUniqueId(file))
-                            .put("width", size.optInt("width", 0))
-                            .put("height", size.optInt("height", 0))
-                            .put("file_size", fileSize(file))
-                    )
+                    val photoId = fileId(file)
+                    val pWidth = size.optInt("width", 0)
+                    val pHeight = size.optInt("height", 0)
+                    BotApiFileMeta.record(photoId, MediaMeta(width = pWidth, height = pHeight))
+                    val photo = JSONObject()
+                        .put("file_id", photoId)
+                        .put("file_unique_id", fileUniqueId(file))
+                        .put("width", pWidth)
+                        .put("height", pHeight)
+                    // file_size is only knowable once TDLib has the download size/local
+                    // file; omit it when unknown instead of reporting a misleading 0.
+                    val bytes = fileSize(file)
+                    if (bytes > 0L) photo.put("file_size", bytes)
+                    photos.put(photo)
                 }
                 if (photos.length() > 0) out.put("photo", photos)
                 fillCaption(out, content.optJSONObject("caption"))
+                if (content.optBoolean("show_caption_above_media", false)) {
+                    out.put("show_caption_above_media", true)
+                }
                 if (content.optBoolean("has_spoiler", false)) out.put("has_media_spoiler", true)
             }
 
             "messageVideo" -> {
                 val video = content.optJSONObject("video") ?: return
-                out.put(
-                    "video",
-                    mediaFile(video.optJSONObject("video"), content.optString("file_name"))
-                        .put("width", video.optInt("width", 0))
-                        .put("height", video.optInt("height", 0))
-                        .put("duration", video.optInt("duration", 0))
-                        .put("mime_type", video.optString("mime_type").ifBlank { "video/mp4" })
+                val mappedFile = mediaFile(video.optJSONObject("video"), video.optString("file_name"))
+                    .put("width", video.optInt("width", 0))
+                    .put("height", video.optInt("height", 0))
+                    .put("duration", video.optInt("duration", 0))
+                    .put("mime_type", video.optString("mime_type").ifBlank { "video/mp4" })
+                BotApiFileMeta.record(
+                    mappedFile.optString("file_id"),
+                    MediaMeta(
+                        width = video.optInt("width", 0),
+                        height = video.optInt("height", 0),
+                        durationSeconds = video.optInt("duration", 0)
+                    )
                 )
+                out.put("video", mappedFile)
                 fillCaption(out, content.optJSONObject("caption"))
+                if (content.optBoolean("show_caption_above_media", false)) {
+                    out.put("show_caption_above_media", true)
+                }
                 if (content.optBoolean("has_spoiler", false)) out.put("has_media_spoiler", true)
             }
 
             "messageAnimation" -> {
                 val animation = content.optJSONObject("animation") ?: return
-                out.put(
-                    "animation",
-                    mediaFile(animation.optJSONObject("animation"), content.optString("file_name"))
-                        .put("width", animation.optInt("width", 0))
-                        .put("height", animation.optInt("height", 0))
-                        .put("duration", animation.optInt("duration", 0))
-                        .put("mime_type", animation.optString("mime_type").ifBlank { "video/mp4" })
+                val mappedFile = mediaFile(animation.optJSONObject("animation"), animation.optString("file_name"))
+                    .put("width", animation.optInt("width", 0))
+                    .put("height", animation.optInt("height", 0))
+                    .put("duration", animation.optInt("duration", 0))
+                    .put("mime_type", animation.optString("mime_type").ifBlank { "video/mp4" })
+                BotApiFileMeta.record(
+                    mappedFile.optString("file_id"),
+                    MediaMeta(
+                        width = animation.optInt("width", 0),
+                        height = animation.optInt("height", 0),
+                        durationSeconds = animation.optInt("duration", 0)
+                    )
                 )
+                out.put("animation", mappedFile)
                 fillCaption(out, content.optJSONObject("caption"))
             }
 
@@ -310,41 +441,61 @@ class BotApiMapper(private val td: TdClient) {
                 val voice = content.optJSONObject("voice_note") ?: return
                 out.put(
                     "voice",
-                    mediaFile(voice.optJSONObject("voice_note"), "voice.ogg")
-                        .put("duration", content.optInt("duration", 0))
-                        .put("mime_type", content.optString("mime_type").ifBlank { "audio/ogg" })
+                    mediaFile(voice.optJSONObject("voice_note"), voice.optString("file_name").ifBlank { "voice.ogg" })
+                        .put("duration", voice.optInt("duration", 0))
+                        .put("mime_type", voice.optString("mime_type").ifBlank { "audio/ogg" })
                 )
                 fillCaption(out, content.optJSONObject("caption"))
             }
 
             "messageVideoNote" -> {
                 val note = content.optJSONObject("video_note") ?: return
-                out.put(
-                    "video_note",
-                    mediaFile(note.optJSONObject("video_note"), "video_note.mp4")
-                        .put("length", content.optInt("length", 0))
-                        .put("duration", content.optInt("duration", 0))
+                val mappedFile = mediaFile(note.optJSONObject("video_note"), note.optString("file_name").ifBlank { "video_note.mp4" })
+                    .put("length", note.optInt("length", 0))
+                    .put("duration", note.optInt("duration", 0))
+                val length = note.optInt("length", 0)
+                BotApiFileMeta.record(
+                    mappedFile.optString("file_id"),
+                    MediaMeta(
+                        width = length,
+                        height = length,
+                        durationSeconds = note.optInt("duration", 0)
+                    )
                 )
+                out.put("video_note", mappedFile)
             }
 
             "messageSticker" -> {
                 val sticker = content.optJSONObject("sticker") ?: return
                 val file = sticker.optJSONObject("sticker") ?: return
-                val isAnimated = sticker.optJSONObject("format")
-                    ?.optString("@type") == "stickerFormatAnimated"
-                val isVideo = sticker.optJSONObject("format")
-                    ?.optString("@type") == "stickerFormatVideo"
-                out.put(
-                    "sticker",
-                    mediaFile(file, "sticker.webp")
-                        .put("width", sticker.optInt("width", 0))
-                        .put("height", sticker.optInt("height", 0))
-                        .put("is_animated", isAnimated)
-                        .put("is_video", isVideo)
-                        .put("emoji", sticker.optString("emoji"))
-                        .put("set_name", "")
-                        .put("type", if (isVideo) "video" else if (isAnimated) "animated" else "regular")
+                val format = sticker.optJSONObject("format")?.optString("@type").orEmpty()
+                val isAnimated = format == "stickerFormatTgs" || format == "stickerFormatAnimated"
+                val isVideo = format == "stickerFormatWebm" || format == "stickerFormatVideo"
+                val outSticker = mediaFile(file, "sticker.webp")
+                    .put("width", sticker.optInt("width", 0))
+                    .put("height", sticker.optInt("height", 0))
+                    .put("is_animated", isAnimated)
+                    .put("is_video", isVideo)
+                    .put("emoji", sticker.optString("emoji"))
+                    .put("set_name", "")
+                    .put("type", if (isVideo) "video" else if (isAnimated) "animated" else "regular")
+                BotApiFileMeta.record(
+                    outSticker.optString("file_id"),
+                    MediaMeta(
+                        width = sticker.optInt("width", 0),
+                        height = sticker.optInt("height", 0)
+                    )
                 )
+                val fullType = sticker.optJSONObject("full_type")
+                if (fullType?.optString("@type") == "stickerFullTypeCustomEmoji") {
+                    outSticker.put("custom_emoji_id", fullType.optLong("custom_emoji_id").toString())
+                }
+                if (fullType?.optString("@type") == "stickerFullTypeRegular" &&
+                    fullType.optJSONObject("premium_animation") != null
+                ) {
+                    outSticker.put("premium_animation", JSONObject())
+                }
+                out.put("sticker", outSticker)
             }
 
             "messageLocation" -> {
@@ -376,6 +527,11 @@ class BotApiMapper(private val td: TdClient) {
 
             "messagePoll" -> {
                 content.optJSONObject("poll")?.let { out.put("poll", poll(it)) }
+                if (content.has("description")) {
+                    val description = content.optJSONObject("description")
+                    val descText = description?.optString("text").orEmpty()
+                    if (descText.isNotBlank()) out.put("poll_description", descText)
+                }
             }
 
             "messageDice" -> {
@@ -388,13 +544,16 @@ class BotApiMapper(private val td: TdClient) {
             }
 
             "messageInvoice" -> {
+                val product = content.optJSONObject("product_info")
+                val description = product?.optJSONObject("description")?.optString("text").orEmpty()
                 out.put(
                     "invoice",
                     JSONObject()
-                        .put("title", content.optString("title"))
-                        .put("description", content.optString("description"))
+                        .put("title", product?.optString("title").orEmpty())
+                        .put("description", description)
                         .put("currency", content.optString("currency"))
-                        .put("total_amount", content.optInt("total_amount", 0))
+                        .put("total_amount", content.optLong("total_amount", 0L))
+                        .put("start_parameter", content.optString("start_parameter"))
                 )
             }
         }
@@ -443,7 +602,8 @@ class BotApiMapper(private val td: TdClient) {
                 "textEntityTypePre" -> mapped.put("type", "pre")
                 "textEntityTypePreCode" -> mapped.put("type", "pre")
                     .put("language", type.optString("language"))
-                "textEntityTypeBlockquote" -> mapped.put("type", "blockquote")
+                "textEntityTypeBlockQuote" -> mapped.put("type", "blockquote")
+                "textEntityTypeExpandableBlockQuote" -> mapped.put("type", "expandable_blockquote")
                 "textEntityTypeTextUrl" -> mapped.put("type", "text_link")
                     .put("url", type.optString("url"))
                 "textEntityTypeUrl" -> mapped.put("type", "url")
@@ -466,31 +626,63 @@ class BotApiMapper(private val td: TdClient) {
         return result
     }
 
-    private fun poll(poll: JSONObject): JSONObject {
+    private suspend fun poll(poll: JSONObject): JSONObject {
         val options = JSONArray()
         val rawOptions = poll.optJSONArray("options") ?: JSONArray()
         for (index in 0 until rawOptions.length()) {
             val option = rawOptions.optJSONObject(index) ?: continue
-            options.put(
-                JSONObject()
-                    .put("text", option.optString("text"))
-                    .put("voter_count", option.optInt("voter_count", 0))
-            )
+            val textObject = option.optJSONObject("text")
+            val optionJson = JSONObject()
+                .put("text", textObject?.optString("text") ?: option.optString("text"))
+                .put("voter_count", option.optInt("voter_count", 0))
+            val entityArray = textObject?.optJSONArray("entities")
+            if (entityArray != null && entityArray.length() > 0) {
+                val mapped = entities(entityArray)
+                if (mapped.length() > 0) optionJson.put("text_entities", mapped)
+            }
+            if (option.optBoolean("is_chosen", false)) optionJson.put("is_chosen", true)
+            if (option.optBoolean("is_being_chosen", false)) optionJson.put("is_being_chosen", true)
+            options.put(optionJson)
         }
         val type = poll.optJSONObject("type")
         val isQuiz = type?.optString("@type") == "pollTypeQuiz"
-        return JSONObject()
+        val questionObject = poll.optJSONObject("question")
+        val result = JSONObject()
             .put("id", poll.optLong("id").toString())
-            .put("question", poll.optString("question"))
+            .put("question", questionObject?.optString("text") ?: poll.optString("question"))
             .put("options", options)
             .put("total_voter_count", poll.optInt("total_voter_count", 0))
             .put("is_closed", poll.optBoolean("is_closed", false))
             .put("is_anonymous", poll.optBoolean("is_anonymous", true))
             .put("type", if (isQuiz) "quiz" else "regular")
-            .put(
-                "allows_multiple_answers",
-                type?.optBoolean("allow_multiple_answers", false) ?: false
-            )
+            .put("allows_multiple_answers", poll.optBoolean("allows_multiple_answers", false))
+        questionObject?.optJSONArray("entities")?.let { rawEntities ->
+            val mapped = entities(rawEntities)
+            if (mapped.length() > 0) result.put("question_entities", mapped)
+        }
+        if (poll.optBoolean("allows_revoting", false)) result.put("allows_revoting", true)
+        val openPeriod = poll.optInt("open_period", 0)
+        if (openPeriod > 0) result.put("open_period", openPeriod)
+        val closeDate = poll.optLong("close_date", 0L)
+        if (closeDate > 0L) result.put("close_date", closeDate)
+        if (isQuiz) {
+            val correctIds = type.optJSONArray("correct_option_ids")
+            if (correctIds != null && correctIds.length() > 0) {
+                result.put("correct_option_id", correctIds.optInt(0, 0))
+            } else if (type.has("correct_option_id")) {
+                result.put("correct_option_id", type.optInt("correct_option_id", 0))
+            }
+            val explanationObject = type.optJSONObject("explanation")
+            val explanation = explanationObject?.optString("text") ?: type.optString("explanation")
+            if (explanation.isNotBlank()) {
+                result.put("explanation", explanation)
+                explanationObject?.optJSONArray("entities")?.let { rawEntities ->
+                    val mapped = entities(rawEntities)
+                    if (mapped.length() > 0) result.put("explanation_entities", mapped)
+                }
+            }
+        }
+        return result
     }
 
     private fun location(location: JSONObject): JSONObject = JSONObject()
@@ -586,6 +778,10 @@ class BotApiMapper(private val td: TdClient) {
         return chat
     }
 
+    fun invalidateChat(chatId: Long) {
+        chatCache.remove(chatId)
+    }
+
     suspend fun user(userId: Long): JSONObject {
         if (userId == 0L) return JSONObject().put("id", 0L).put("is_bot", false)
         userCache[userId]?.let { return JSONObject(it.toString()) }
@@ -644,8 +840,14 @@ class BotApiMapper(private val td: TdClient) {
         }
 
         fun fileSize(file: JSONObject): Long {
+            val localPath = file.optJSONObject("local")?.optString("path").orEmpty()
+            if (localPath.isNotBlank()) {
+                val local = File(localPath)
+                if (local.isFile && local.length() > 0L) return local.length()
+            }
             val size = file.optLong("size", 0L)
-            return if (size > 0L) size else file.optLong("expected_size", 0L)
+            if (size > 0L) return size
+            return file.optLong("expected_size", 0L)
         }
 
         private fun decodeBase64(value: String): String? {

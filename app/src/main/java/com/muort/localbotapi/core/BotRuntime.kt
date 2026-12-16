@@ -24,6 +24,23 @@ object BotRuntime {
         val avatarPath: String? = null
     )
 
+    /**
+     * Avatar identity of the currently selected conversation. Forum topics use the
+     * topic icon (color / custom emoji), everything else uses the real chat photo.
+     */
+    data class ConversationProfile(
+        val targetKey: String = "",
+        val chatTitle: String = "",
+        val avatarFileKey: String? = null,
+        val avatarPath: String? = null,
+        val isTopic: Boolean = false,
+        val topicTitle: String? = null,
+        val topicIconColor: Int? = null,
+        val topicIconEmoji: String? = null,
+        val topicAvatarFileKey: String? = null,
+        val topicAvatarPath: String? = null
+    )
+
     val serverRunning = MutableStateFlow(false)
     val serviceActive = MutableStateFlow(false)
     val serviceState = MutableStateFlow(ServiceState.STOPPED)
@@ -33,6 +50,7 @@ object BotRuntime {
     val logs = MutableStateFlow<List<String>>(emptyList())
     val activeTarget = MutableStateFlow<ResolvedTarget?>(null)
     val botProfile = MutableStateFlow(BotProfile())
+    val conversationProfile = MutableStateFlow(ConversationProfile())
 
     /** Live Telegram messages emitted by the active TDLib session. */
     val liveMessages = MutableSharedFlow<LiveChatMessage>(
@@ -57,6 +75,23 @@ object BotRuntime {
         extraBufferCapacity = 16,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
+
+    data class CallbackAlert(
+        val text: String,
+        val showAlert: Boolean,
+        val url: String
+    )
+
+    /** Answers produced by `answerCallbackQuery` for buttons tapped in the chat timeline. */
+    val callbackAlerts = MutableSharedFlow<CallbackAlert>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    fun callbackAnswer(text: String, showAlert: Boolean, url: String) {
+        if (text.isBlank() && url.isBlank() && !showAlert) return
+        callbackAlerts.tryEmit(CallbackAlert(text, showAlert, url))
+    }
 
     fun publishMediaPath(fileKey: String, path: String) {
         if (fileKey.isBlank() || path.isBlank()) return

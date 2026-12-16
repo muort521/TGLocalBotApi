@@ -42,7 +42,7 @@ class LocalBotServer(
     private val sendWorkingDir: () -> JSONObject
 ) : NanoHTTPD(hostname, port) {
 
-    private val botApi = BotApiDispatcher(context, configProvider, tdProvider)
+    private val botApi = BotApiDispatcher(context, configProvider, tdProvider, workDirProvider)
     private val webhookWorker = WebhookWorker(context) { configProvider().botToken }
     private val downloadTimeoutMs = 30 * 60 * 1000L
 
@@ -825,7 +825,13 @@ class LocalBotServer(
             .put("error_code", code)
             .put("description", description)
         parameters?.let { body.put("parameters", it) }
-        return jsonResponse(status, body)
+        val response = jsonResponse(status, body)
+        if (code == 429) {
+            parameters?.optInt("retry_after", 0)?.takeIf { it > 0 }?.let {
+                response.addHeader("Retry-After", it.toString())
+            }
+        }
+        return response
     }
 
     private fun jsonResponse(status: Response.Status, body: JSONObject): Response {

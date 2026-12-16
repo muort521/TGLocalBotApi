@@ -1,10 +1,13 @@
 package com.muort.localbotapi.ui
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
+import android.view.ViewTreeObserver
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
@@ -117,6 +120,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -131,9 +135,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.muort.localbotapi.BuildConfig
@@ -356,6 +361,7 @@ private fun ChatWorkspace(
     var showAttachmentSheet by remember { mutableStateOf(false) }
     val mediaPaths by BotRuntime.mediaPaths.collectAsStateWithLifecycle()
     val botProfile by BotRuntime.botProfile.collectAsStateWithLifecycle()
+    val conversationProfile by BotRuntime.conversationProfile.collectAsStateWithLifecycle()
     val lanIp = rememberWifiIpv4()
     val mediaFailed by BotRuntime.mediaFailed.collectAsStateWithLifecycle()
     var loadingKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -363,6 +369,7 @@ private fun ChatWorkspace(
     var editingMessage by remember { mutableStateOf<TelegramMessage?>(null) }
     var editingText by remember { mutableStateOf("") }
     var previewMessage by remember { mutableStateOf<TelegramMessage?>(null) }
+    var callbackAlert by remember { mutableStateOf<BotRuntime.CallbackAlert?>(null) }
 
     val targetKey = target?.uiKey
 
@@ -793,6 +800,24 @@ private fun ChatWorkspace(
         }
     }
 
+    LaunchedEffect(Unit) {
+        BotRuntime.callbackAlerts.collect { alert ->
+            if (alert.showAlert) {
+                callbackAlert = alert
+            } else {
+                if (alert.text.isNotBlank()) {
+                    Toast.makeText(context, alert.text, Toast.LENGTH_SHORT).show()
+                }
+                if (alert.url.isNotBlank()) {
+                    val opened = runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(alert.url)))
+                    }.isSuccess
+                    if (!opened) Toast.makeText(context, alert.url, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     
     fun startService() {
         val current = target
@@ -961,7 +986,7 @@ private fun ChatWorkspace(
             serviceState = serviceState,
             serverRunning = serverRunning,
             statusText = statusText,
-            botProfile = botProfile,
+            conversationProfile = conversationProfile,
             mediaPaths = mediaPaths,
             onStart = ::startService,
             onStop = ::stopService,
@@ -1284,6 +1309,28 @@ private fun ChatWorkspace(
         )
     }
 
+    callbackAlert?.let { alert ->
+        AlertDialog(
+            onDismissRequest = { callbackAlert = null },
+            title = { Text(stringResource(R.string.app_name)) },
+            text = { Text(alert.text) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        callbackAlert = null
+                        if (alert.url.isNotBlank()) {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(alert.url)))
+                            }
+                        }
+                    }
+                ) {
+                    Text(stringResource(android.R.string.ok))
+                }
+            }
+        )
+    }
+
     pickerLevel?.let { level ->
         TargetPickerSheet(
             appConfig = appConfig,
@@ -1310,7 +1357,7 @@ private fun ChatHeader(
     serviceState: BotRuntime.ServiceState,
     serverRunning: Boolean,
     statusText: String,
-    botProfile: BotRuntime.BotProfile,
+    conversationProfile: BotRuntime.ConversationProfile,
     mediaPaths: Map<String, String>,
     onStart: () -> Unit,
     onStop: () -> Unit,
@@ -1337,11 +1384,63 @@ private fun ChatHeader(
         else -> stringResource(R.string.chat_status_active, statusText)
     }
 
-    val botName = botProfile.name.ifBlank { botProfile.username.orEmpty() }
-        .ifBlank { target?.bot?.label?.ifBlank { target?.bot?.username.orEmpty() }.orEmpty() }
-    val botAvatarPath = botProfile.avatarFileKey?.let { mediaPaths[it] }
-        ?.takeIf { it.isNotBlank() && File(it).isFile }
-        ?: botProfile.avatarPath?.takeIf { it.isNotBlank() && File(it).isFile }
+    val activeProfile = conversationProfile.takeIf { it.targetKey == target?.uiKey }
+    val fallbackChatTitle = target?.chat?.label?.takeIf { it.isNotBlank() }
+        ?: target?.chat?.username?.takeIf { it.isNotBlank() }
+        ?: target?.chat?.chatId.orEmpty()
+            .removePrefix("-100")
+            .removePrefix("-")
+            .ifBlank { target?.chat?.chatId.orEmpty() }
+    val chatTitle = activeProfile?.chatTitle?.takeIf { it.isNotBlank() }
+        ?: fallbackChatTitle
+    val isTopic = activeProfile?.isTopic
+        ?: (target?.chat?.isForum == true && target?.thread?.threadId != null)
+    val topicTitle = activeProfile?.topicTitle?.takeIf { it.isNotBlank() }
+        ?: target?.thread?.label?.takeIf { it.isNotBlank() }
+        ?: target?.thread?.threadId?.toString().orEmpty()
+    fun validAvatarPath(path: String?): String? =
+        path?.takeIf { it.isNotBlank() && File(it).isFile }
+    val chatAvatarPath = validAvatarPath(activeProfile?.avatarFileKey?.let { mediaPaths[it] })
+        ?: validAvatarPath(activeProfile?.avatarPath)
+    val topicAvatarPath = validAvatarPath(activeProfile?.topicAvatarFileKey?.let { mediaPaths[it] })
+        ?: validAvatarPath(activeProfile?.topicAvatarPath)
+    val avatarPath = if (isTopic) topicAvatarPath else chatAvatarPath
+    val topicEmoji = activeProfile?.topicIconEmoji?.takeIf { it.isNotBlank() }
+    val topicColor = activeProfile?.topicIconColor?.let { rgb ->
+        Color(0xFF000000L or (rgb.toLong() and 0xFFFFFFL))
+    }
+    val avatarColor = when {
+        isTopic && topicColor != null -> topicColor
+        isTopic -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
+    val avatarContentColor = when {
+        isTopic && topicColor != null -> {
+            val brightness = topicColor.red * 0.299f +
+                topicColor.green * 0.587f +
+                topicColor.blue * 0.114f
+            if (brightness > 0.55f) Color(0xFF1B1B1F) else Color.White
+        }
+        isTopic -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    val avatarDescription = if (isTopic && topicTitle.isNotBlank()) {
+        "$chatTitle · $topicTitle"
+    } else {
+        chatTitle.ifBlank { null }
+    }
+    val initialSource = chatTitle.trim().let { value ->
+        if (value.startsWith("-") && value.drop(1).all { it.isDigit() }) {
+            value.removePrefix("-100").removePrefix("-")
+        } else {
+            value
+        }
+    }
+    val chatInitial = initialSource
+        .firstOrNull { !it.isWhitespace() }
+        ?.uppercaseChar()
+        ?.toString()
+        ?: "?"
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1355,24 +1454,40 @@ private fun ChatHeader(
         ) {
             Surface(
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
+                color = avatarColor,
                 modifier = Modifier.size(42.dp)
             ) {
-                if (botAvatarPath != null) {
-                    AsyncImage(
-                        model = File(botAvatarPath),
-                        contentDescription = botName,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(CircleShape),
-                        contentScale = ContentScale.Crop
-                    )
-                } else {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Rounded.SmartToy,
-                            contentDescription = botName.ifBlank { null },
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                Box(contentAlignment = Alignment.Center) {
+                    if (avatarPath != null) {
+                        AsyncImage(
+                            model = File(avatarPath),
+                            contentDescription = avatarDescription,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(CircleShape),
+                            contentScale = ContentScale.Crop
+                        )
+                    } else if (isTopic && topicEmoji != null) {
+                        Text(
+                            text = topicEmoji,
+                            fontSize = 22.sp,
+                            lineHeight = 24.sp,
+                            color = avatarContentColor,
+                            maxLines = 1
+                        )
+                    } else if (isTopic) {
+                        Text(
+                            text = "#",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = avatarContentColor
+                        )
+                    } else {
+                        Text(
+                            text = chatInitial,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = avatarContentColor
                         )
                     }
                 }
@@ -3165,6 +3280,36 @@ private fun MessageActionRow(
     }
 }
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+@Composable
+private fun HideSystemBarsForFullscreen() {
+    val view = LocalView.current
+    val activity = LocalContext.current.findActivity()
+    DisposableEffect(view, activity) {
+        val controller = activity?.window?.let { window ->
+            WindowCompat.getInsetsController(window, view).also {
+                it.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                it.hide(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            if (hasFocus) controller?.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+        view.post { controller?.hide(WindowInsetsCompat.Type.systemBars()) }
+        onDispose {
+            view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+}
+
 @Composable
 private fun MediaPreviewDialog(
     message: TelegramMessage,
@@ -3173,14 +3318,15 @@ private fun MediaPreviewDialog(
     onDownload: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    BackHandler(onBack = onDismiss)
     if (!videoPath.isNullOrBlank()) {
-        Dialog(
-            onDismissRequest = onDismiss,
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false
-            )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .clickable {}
         ) {
+            HideSystemBarsForFullscreen()
             ExpandedVideoPlayer(
                 path = videoPath,
                 modifier = Modifier.fillMaxSize(),
@@ -3191,79 +3337,104 @@ private fun MediaPreviewDialog(
         }
         return
     }
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties()
+
+    var scale by remember(previewPath) { mutableStateOf(1f) }
+    var offset by remember(previewPath) { mutableStateOf(Offset.Zero) }
+    val white = Color.White
+
+    fun clampOffset(nextScale: Float, nextOffset: Offset, width: Int, height: Int): Offset {
+        if (nextScale <= 1.01f) return Offset.Zero
+        val maxX = (nextScale - 1f) * width / 2f
+        val maxY = (nextScale - 1f) * height / 2f
+        return Offset(
+            nextOffset.x.coerceIn(-maxX, maxX),
+            nextOffset.y.coerceIn(-maxY, maxY)
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clipToBounds()
+            .clickable {}
     ) {
-        Surface(
-            modifier = Modifier,
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surface
-        ) {
+        HideSystemBarsForFullscreen()
+        if (previewPath != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(previewPath) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                            scale = nextScale
+                            offset = clampOffset(nextScale, offset + pan, size.width, size.height)
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                AsyncImage(
+                    model = File(previewPath),
+                    contentDescription = contentTypeLabel(message.contentType),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                    contentScale = ContentScale.Fit
+                )
+            }
+        } else {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text(
-                    text = contentTypeLabel(message.contentType),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.fillMaxWidth()
+                CircularProgressIndicator(
+                    modifier = Modifier.size(30.dp),
+                    strokeWidth = 2.5.dp,
+                    color = white
                 )
                 Spacer(Modifier.height(10.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 200.dp, max = 420.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (previewPath != null) {
-                        AsyncImage(
-                            model = File(previewPath),
-                            contentDescription = contentTypeLabel(message.contentType),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(1f)
-                                .clip(RoundedCornerShape(14.dp)),
-                            contentScale = ContentScale.Fit
-                        )
-                    } else {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(26.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                text = stringResource(R.string.chat_preview_loading),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(onClick = onDismiss) {
-                        Text(stringResource(R.string.chat_preview_close))
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = onDownload,
-                        enabled = message.hasDownloadableMedia
-                    ) {
-                        Icon(
-                            Icons.Rounded.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.chat_preview_save))
-                    }
+                Text(
+                    text = stringResource(R.string.chat_preview_loading),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = white.copy(alpha = 0.8f)
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .background(Color.Black.copy(alpha = 0.45f))
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.chat_preview_close),
+                    tint = white
+                )
+            }
+            if (scale > 1.01f) {
+                Text(
+                    text = String.format(Locale.US, "%.1fx", scale),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = white.copy(alpha = 0.85f)
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            if (message.hasDownloadableMedia) {
+                IconButton(onClick = onDownload) {
+                    Icon(
+                        Icons.Rounded.Download,
+                        contentDescription = stringResource(R.string.chat_preview_save),
+                        tint = white
+                    )
                 }
             }
         }
@@ -3415,8 +3586,7 @@ private fun ExpandedVideoPlayer(
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
                 .background(Color.Black.copy(alpha = 0.45f))
-                .statusBarsPadding()
-                .padding(horizontal = 4.dp, vertical = 2.dp),
+                .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onDismiss) {
@@ -3476,7 +3646,6 @@ private fun ExpandedVideoPlayer(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .background(Color.Black.copy(alpha = 0.5f))
-                .navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
             Slider(
@@ -3556,6 +3725,7 @@ private fun MutedVideoPlayer(path: String, modifier: Modifier) {
                     player.isLooping = true
                     start()
                 }
+                setOnErrorListener { _, _, _ -> true }
                 view = this
             }
         },

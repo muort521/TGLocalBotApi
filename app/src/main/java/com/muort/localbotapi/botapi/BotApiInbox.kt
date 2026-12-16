@@ -57,17 +57,13 @@ object BotApiInbox {
         val appContext = context.applicationContext
         scope.launch {
             val queue = UpdateQueue.get(appContext)
-            var mapperClient: TdClient? = null
-            var mapper: BotApiMapper? = null
+            val mappers = java.util.WeakHashMap<TdClient, BotApiMapper>()
             for (event in channel) {
                 try {
-                    // One mapper per TDLib client keeps the chat/user lookup caches warm;
-                    // a new client (bot switch) starts with empty caches anyway.
-                    if (event.td !== mapperClient) {
-                        mapperClient = event.td
-                        mapper = BotApiMapper(event.td)
-                    }
-                    val mapped = mapper?.map(event.raw) ?: continue
+                    // Keep one mapper per TDLib client so a bot switch cannot mix caches
+                    // between the old and new session.
+                    val mapper = mappers.getOrPut(event.td) { BotApiMapper(event.td) }
+                    val mapped = mapper.map(event.raw) ?: continue
                     queue.append(event.botKey, mapped)
                     queue.prune(event.botKey)
                 } catch (e: Exception) {
