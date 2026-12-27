@@ -72,14 +72,14 @@ Actions → `release` → Run workflow。`td_tag` 留空即自动取 [muort521/a
 ## TDLib 来源
 
 <!-- TD-SOURCE:START -->
-当前 TDLib 版本：**1.8.72**，来自 [muort521/android-libtdjson](https://github.com/muort521/android-libtdjson) 对应 Release 的 `jniLibs.tar.gz`（含四种 ABI）。
+当前 TDLib 版本：**1.8.73**，来自 [muort521/android-libtdjson](https://github.com/muort521/android-libtdjson) 对应 Release 的 `jniLibs.tar.gz`（含四种 ABI）。
 
 | ABI | 大小 | SHA-256 |
 | --- | --- | --- |
-| `arm64-v8a` | 29,125,744 bytes | `31a9d479f971e731d72127ed6dac69dc2f62928a53524a5b76609291ffcb08c2` |
-| `armeabi-v7a` | 21,032,020 bytes | `fa8329b820eb0f232029b3ae1cc531de632fde93bcd2821a769edbc25df2cd2c` |
-| `x86_64` | 29,178,496 bytes | `efe4d0bac88fc0e4bd2bfca7b197a9c9ff3720f820e3a7bdf8826d78cc8b04a9` |
-| `x86` | 32,037,028 bytes | `9466266fcac58655bbc937811107cf649ae98993b089b66a30e1118992b2e4a5` |
+| `arm64-v8a` | 29,333,304 bytes | `562c3a34d1f0523315ec19bfc1d909482ca027f92b0106bc47847778d7fc1160` |
+| `armeabi-v7a` | 21,182,892 bytes | `f224edf02674e6e994a83d93a8895d23e92e1c5e383d8e6de716e0763f0f3f74` |
+| `x86_64` | 29,389,392 bytes | `8c3ab8b510a891917cbcc4100996e1b089ab5e2ce3370d0c8ab5da409b7f4875` |
+| `x86` | 32,286,212 bytes | `c1c650912d87ad58d025600aaaeb75715836b3f5e175161cfd8d23b8dba79c6f` |
 <!-- TD-SOURCE:END -->
 
 ## 限制
